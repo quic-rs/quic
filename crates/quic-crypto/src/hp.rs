@@ -17,12 +17,19 @@ pub const HEADER_SAMPLE_LEN: usize = 16;
 /// Header protection mask length in bytes (1 byte for first octet + up to 4 PN bytes).
 pub const HEADER_MASK_LEN: usize = 5;
 
-/// Cipher-specific pre-expanded header protection key material.
+/// Cipher-specific header protection key material (pre-expanded under `alloc`, compact raw
+/// bytes in zero-`alloc` `#![no_std]`).
 pub(crate) enum HeaderProtectionKind {
     /// AES-128-ECB header protection key (16 bytes, RFC 9001 §5.4.3).
+    #[cfg(feature = "alloc")]
     Aes128(Aes128),
+    #[cfg(not(feature = "alloc"))]
+    Aes128([u8; 16]),
     /// AES-256-ECB header protection key (32 bytes, RFC 9001 §5.4.3).
+    #[cfg(feature = "alloc")]
     Aes256(Aes256),
+    #[cfg(not(feature = "alloc"))]
+    Aes256([u8; 32]),
     /// ChaCha20 header protection key (32 bytes, RFC 9001 §5.4.4).
     ChaCha20([u8; 32]),
 }
@@ -40,8 +47,14 @@ pub struct HeaderProtectionKey {
 
 impl Drop for HeaderProtectionKey {
     fn drop(&mut self) {
-        if let HeaderProtectionKind::ChaCha20(ref mut k) = self.kind {
-            k.zeroize();
+        match &mut self.kind {
+            #[cfg(not(feature = "alloc"))]
+            HeaderProtectionKind::Aes128(k) => k.zeroize(),
+            #[cfg(not(feature = "alloc"))]
+            HeaderProtectionKind::Aes256(k) => k.zeroize(),
+            #[cfg(feature = "alloc")]
+            HeaderProtectionKind::Aes128(_) | HeaderProtectionKind::Aes256(_) => {}
+            HeaderProtectionKind::ChaCha20(k) => k.zeroize(),
         }
         #[cfg(test)]
         {
@@ -74,10 +87,13 @@ impl HeaderProtectionKey {
             out[..16].copy_from_slice(&key);
             out
         };
-        let cipher = Aes128::new((&key).into());
+        #[cfg(feature = "alloc")]
+        let kind = HeaderProtectionKind::Aes128(Aes128::new((&key).into()));
+        #[cfg(not(feature = "alloc"))]
+        let kind = HeaderProtectionKind::Aes128(key);
         key.zeroize();
         Self {
-            kind: HeaderProtectionKind::Aes128(cipher),
+            kind,
             #[cfg(test)]
             raw_key_copy,
             #[cfg(test)]
@@ -85,15 +101,18 @@ impl HeaderProtectionKey {
         }
     }
 
-    /// Creates an AES-256 header protection key with pre-expanded round keys.
+    /// Creates an AES-256 header protection key.
     #[must_use]
     pub fn new_aes_256(mut key: [u8; 32]) -> Self {
         #[cfg(test)]
         let raw_key_copy = key;
-        let cipher = Aes256::new((&key).into());
+        #[cfg(feature = "alloc")]
+        let kind = HeaderProtectionKind::Aes256(Aes256::new((&key).into()));
+        #[cfg(not(feature = "alloc"))]
+        let kind = HeaderProtectionKind::Aes256(key);
         key.zeroize();
         Self {
-            kind: HeaderProtectionKind::Aes256(cipher),
+            kind,
             #[cfg(test)]
             raw_key_copy,
             #[cfg(test)]
@@ -119,12 +138,18 @@ impl HeaderProtectionKey {
         match &self.kind {
             HeaderProtectionKind::Aes128(cipher) => {
                 let mut block = *sample;
+                #[cfg(feature = "alloc")]
                 cipher.encrypt_block((&mut block).into());
+                #[cfg(not(feature = "alloc"))]
+                Aes128::new(cipher.into()).encrypt_block((&mut block).into());
                 [block[0], block[1], block[2], block[3], block[4]]
             }
             HeaderProtectionKind::Aes256(cipher) => {
                 let mut block = *sample;
+                #[cfg(feature = "alloc")]
                 cipher.encrypt_block((&mut block).into());
+                #[cfg(not(feature = "alloc"))]
+                Aes256::new(cipher.into()).encrypt_block((&mut block).into());
                 [block[0], block[1], block[2], block[3], block[4]]
             }
             HeaderProtectionKind::ChaCha20(key) => {

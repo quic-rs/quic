@@ -4,6 +4,8 @@ use core::fmt;
 
 use aes_gcm::aead::AeadInOut;
 use aes_gcm::{Aes128Gcm, Aes256Gcm, KeyInit};
+#[cfg(feature = "alloc")]
+use alloc::boxed::Box;
 use chacha20poly1305::ChaCha20Poly1305;
 use zeroize::Zeroize;
 
@@ -73,32 +75,42 @@ fn decrypt_preserving_ciphertext(
     })
 }
 
-/// Pre-expanded cipher-specific AEAD state (zeroized automatically on drop).
+/// Pre-expanded cipher-specific AEAD state under `alloc` (boxed to keep `PacketKey` small),
+/// or raw key bytes in zero-`alloc` `#![no_std]` to preserve the `< 32 KiB` embedded footprint.
 pub(crate) enum PacketKeyKind {
-    /// Pure-Rust `TLS_AES_128_GCM_SHA256` expanded key schedule + GHASH table.
-    Aes128Gcm(Aes128Gcm),
-    /// Pure-Rust `TLS_AES_256_GCM_SHA384` expanded key schedule + GHASH table.
-    Aes256Gcm(Aes256Gcm),
-    /// Pure-Rust `TLS_CHACHA20_POLY1305_SHA256` expanded cipher.
-    ChaCha20Poly1305(ChaCha20Poly1305),
+    /// `TLS_AES_128_GCM_SHA256` expanded key schedule + GHASH table (when `alloc` enabled) or 16-byte key.
+    #[cfg(feature = "alloc")]
+    Aes128Gcm(Box<Aes128Gcm>),
+    #[cfg(not(feature = "alloc"))]
+    Aes128Gcm([u8; 16]),
+    /// `TLS_AES_256_GCM_SHA384` expanded key schedule + GHASH table (when `alloc` enabled) or 32-byte key.
+    #[cfg(feature = "alloc")]
+    Aes256Gcm(Box<Aes256Gcm>),
+    #[cfg(not(feature = "alloc"))]
+    Aes256Gcm([u8; 32]),
+    /// `TLS_CHACHA20_POLY1305_SHA256` expanded cipher (when `alloc` enabled) or 32-byte key.
+    #[cfg(feature = "alloc")]
+    ChaCha20Poly1305(Box<ChaCha20Poly1305>),
+    #[cfg(not(feature = "alloc"))]
+    ChaCha20Poly1305([u8; 32]),
     /// Opt-in hardware-accelerated `graviola` AES-128-GCM (AES-NI/VAES + PCLMULQDQ or ARMv8 Crypto).
     #[cfg(all(
         feature = "hw-crypto",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    HwAes128Gcm(std::boxed::Box<graviola::aead::AesGcm>),
+    HwAes128Gcm(Box<graviola::aead::AesGcm>),
     /// Opt-in hardware-accelerated `graviola` AES-256-GCM.
     #[cfg(all(
         feature = "hw-crypto",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    HwAes256Gcm(std::boxed::Box<graviola::aead::AesGcm>),
+    HwAes256Gcm(Box<graviola::aead::AesGcm>),
     /// Opt-in hardware-accelerated `graviola` ChaCha20-Poly1305 (AVX2/AVX-512/NEON).
     #[cfg(all(
         feature = "hw-crypto",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    HwChaCha20Poly1305(std::boxed::Box<graviola::aead::ChaCha20Poly1305>),
+    HwChaCha20Poly1305(Box<graviola::aead::ChaCha20Poly1305>),
 }
 
 /// QUIC packet protection key (pre-expanded AEAD key schedule + 12-byte IV).
@@ -115,6 +127,11 @@ pub struct PacketKey {
 
 impl Drop for PacketKey {
     fn drop(&mut self) {
+        #[cfg(not(feature = "alloc"))]
+        match &mut self.kind {
+            PacketKeyKind::Aes128Gcm(k) => k.zeroize(),
+            PacketKeyKind::Aes256Gcm(k) | PacketKeyKind::ChaCha20Poly1305(k) => k.zeroize(),
+        }
         self.iv.zeroize();
         #[cfg(test)]
         {
@@ -164,15 +181,16 @@ impl PacketKey {
     /// Constructs an AES-128-GCM packet key, using the opt-in `hw-crypto` backend when enabled
     /// and supported by the host CPU, or pre-expanded pure-Rust `aes-gcm` otherwise.
     #[must_use]
-    pub fn new_aes_128_gcm(mut key: [u8; 16], iv: [u8; AEAD_IV_LEN]) -> Self {
-        #[cfg(test)]
-        let (raw_key_copy, raw_key_len) = copy_raw_key(&key);
+    pub fn new_aes_128_gcm(key: [u8; 16], iv: [u8; AEAD_IV_LEN]) -> Self {
         #[cfg(all(
             feature = "hw-crypto",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         if graviola::util::is_cpu_supported() {
-            let cipher = std::boxed::Box::new(graviola::aead::AesGcm::new(&key));
+            let mut key = key;
+            #[cfg(test)]
+            let (raw_key_copy, raw_key_len) = copy_raw_key(&key);
+            let cipher = Box::new(graviola::aead::AesGcm::new(&key));
             key.zeroize();
             return Self {
                 kind: PacketKeyKind::HwAes128Gcm(cipher),
@@ -183,16 +201,7 @@ impl PacketKey {
                 raw_key_len,
             };
         }
-        let cipher = Aes128Gcm::new((&key).into());
-        key.zeroize();
-        Self {
-            kind: PacketKeyKind::Aes128Gcm(cipher),
-            iv,
-            #[cfg(test)]
-            raw_key_copy,
-            #[cfg(test)]
-            raw_key_len,
-        }
+        Self::new_aes_128_gcm_pure_rust(key, iv)
     }
 
     /// Constructs a strictly pure-Rust software AES-128-GCM packet key even when `hw-crypto` is
@@ -201,10 +210,13 @@ impl PacketKey {
     pub fn new_aes_128_gcm_pure_rust(mut key: [u8; 16], iv: [u8; AEAD_IV_LEN]) -> Self {
         #[cfg(test)]
         let (raw_key_copy, raw_key_len) = copy_raw_key(&key);
-        let cipher = Aes128Gcm::new((&key).into());
+        #[cfg(feature = "alloc")]
+        let kind = PacketKeyKind::Aes128Gcm(Box::new(Aes128Gcm::new((&key).into())));
+        #[cfg(not(feature = "alloc"))]
+        let kind = PacketKeyKind::Aes128Gcm(key);
         key.zeroize();
         Self {
-            kind: PacketKeyKind::Aes128Gcm(cipher),
+            kind,
             iv,
             #[cfg(test)]
             raw_key_copy,
@@ -216,15 +228,16 @@ impl PacketKey {
     /// Constructs an AES-256-GCM packet key, using the opt-in `hw-crypto` backend when enabled
     /// and supported by the host CPU, or pre-expanded pure-Rust `aes-gcm` otherwise.
     #[must_use]
-    pub fn new_aes_256_gcm(mut key: [u8; 32], iv: [u8; AEAD_IV_LEN]) -> Self {
-        #[cfg(test)]
-        let (raw_key_copy, raw_key_len) = copy_raw_key(&key);
+    pub fn new_aes_256_gcm(key: [u8; 32], iv: [u8; AEAD_IV_LEN]) -> Self {
         #[cfg(all(
             feature = "hw-crypto",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         if graviola::util::is_cpu_supported() {
-            let cipher = std::boxed::Box::new(graviola::aead::AesGcm::new(&key));
+            let mut key = key;
+            #[cfg(test)]
+            let (raw_key_copy, raw_key_len) = copy_raw_key(&key);
+            let cipher = Box::new(graviola::aead::AesGcm::new(&key));
             key.zeroize();
             return Self {
                 kind: PacketKeyKind::HwAes256Gcm(cipher),
@@ -235,16 +248,7 @@ impl PacketKey {
                 raw_key_len,
             };
         }
-        let cipher = Aes256Gcm::new((&key).into());
-        key.zeroize();
-        Self {
-            kind: PacketKeyKind::Aes256Gcm(cipher),
-            iv,
-            #[cfg(test)]
-            raw_key_copy,
-            #[cfg(test)]
-            raw_key_len,
-        }
+        Self::new_aes_256_gcm_pure_rust(key, iv)
     }
 
     /// Constructs a strictly pure-Rust software AES-256-GCM packet key even when `hw-crypto` is
@@ -253,10 +257,13 @@ impl PacketKey {
     pub fn new_aes_256_gcm_pure_rust(mut key: [u8; 32], iv: [u8; AEAD_IV_LEN]) -> Self {
         #[cfg(test)]
         let (raw_key_copy, raw_key_len) = copy_raw_key(&key);
-        let cipher = Aes256Gcm::new((&key).into());
+        #[cfg(feature = "alloc")]
+        let kind = PacketKeyKind::Aes256Gcm(Box::new(Aes256Gcm::new((&key).into())));
+        #[cfg(not(feature = "alloc"))]
+        let kind = PacketKeyKind::Aes256Gcm(key);
         key.zeroize();
         Self {
-            kind: PacketKeyKind::Aes256Gcm(cipher),
+            kind,
             iv,
             #[cfg(test)]
             raw_key_copy,
@@ -268,15 +275,16 @@ impl PacketKey {
     /// Constructs a ChaCha20-Poly1305 packet key, using the opt-in `hw-crypto` backend when
     /// enabled and supported by the host CPU, or pure-Rust `chacha20poly1305` otherwise.
     #[must_use]
-    pub fn new_chacha20_poly1305(mut key: [u8; 32], iv: [u8; AEAD_IV_LEN]) -> Self {
-        #[cfg(test)]
-        let (raw_key_copy, raw_key_len) = copy_raw_key(&key);
+    pub fn new_chacha20_poly1305(key: [u8; 32], iv: [u8; AEAD_IV_LEN]) -> Self {
         #[cfg(all(
             feature = "hw-crypto",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         if graviola::util::is_cpu_supported() {
-            let cipher = std::boxed::Box::new(graviola::aead::ChaCha20Poly1305::new(key));
+            let mut key = key;
+            #[cfg(test)]
+            let (raw_key_copy, raw_key_len) = copy_raw_key(&key);
+            let cipher = Box::new(graviola::aead::ChaCha20Poly1305::new(key));
             key.zeroize();
             return Self {
                 kind: PacketKeyKind::HwChaCha20Poly1305(cipher),
@@ -287,16 +295,7 @@ impl PacketKey {
                 raw_key_len,
             };
         }
-        let cipher = ChaCha20Poly1305::new((&key).into());
-        key.zeroize();
-        Self {
-            kind: PacketKeyKind::ChaCha20Poly1305(cipher),
-            iv,
-            #[cfg(test)]
-            raw_key_copy,
-            #[cfg(test)]
-            raw_key_len,
-        }
+        Self::new_chacha20_poly1305_pure_rust(key, iv)
     }
 
     /// Constructs a strictly pure-Rust software ChaCha20-Poly1305 packet key even when `hw-crypto`
@@ -305,10 +304,13 @@ impl PacketKey {
     pub fn new_chacha20_poly1305_pure_rust(mut key: [u8; 32], iv: [u8; AEAD_IV_LEN]) -> Self {
         #[cfg(test)]
         let (raw_key_copy, raw_key_len) = copy_raw_key(&key);
-        let cipher = ChaCha20Poly1305::new((&key).into());
+        #[cfg(feature = "alloc")]
+        let kind = PacketKeyKind::ChaCha20Poly1305(Box::new(ChaCha20Poly1305::new((&key).into())));
+        #[cfg(not(feature = "alloc"))]
+        let kind = PacketKeyKind::ChaCha20Poly1305(key);
         key.zeroize();
         Self {
-            kind: PacketKeyKind::ChaCha20Poly1305(cipher),
+            kind,
             iv,
             #[cfg(test)]
             raw_key_copy,
@@ -439,19 +441,34 @@ impl PacketKey {
         let nonce_bytes = self.nonce_for_path(path_id, packet_number);
         match &self.kind {
             PacketKeyKind::Aes128Gcm(cipher) => {
+                #[cfg(feature = "alloc")]
                 let tag = cipher
+                    .encrypt_inout_detached((&nonce_bytes).into(), aad, payload.into())
+                    .map_err(|_| CryptoError::EncryptFailed)?;
+                #[cfg(not(feature = "alloc"))]
+                let tag = Aes128Gcm::new(cipher.into())
                     .encrypt_inout_detached((&nonce_bytes).into(), aad, payload.into())
                     .map_err(|_| CryptoError::EncryptFailed)?;
                 Ok(tag.into())
             }
             PacketKeyKind::Aes256Gcm(cipher) => {
+                #[cfg(feature = "alloc")]
                 let tag = cipher
+                    .encrypt_inout_detached((&nonce_bytes).into(), aad, payload.into())
+                    .map_err(|_| CryptoError::EncryptFailed)?;
+                #[cfg(not(feature = "alloc"))]
+                let tag = Aes256Gcm::new(cipher.into())
                     .encrypt_inout_detached((&nonce_bytes).into(), aad, payload.into())
                     .map_err(|_| CryptoError::EncryptFailed)?;
                 Ok(tag.into())
             }
             PacketKeyKind::ChaCha20Poly1305(cipher) => {
+                #[cfg(feature = "alloc")]
                 let tag = cipher
+                    .encrypt_inout_detached((&nonce_bytes).into(), aad, payload.into())
+                    .map_err(|_| CryptoError::EncryptFailed)?;
+                #[cfg(not(feature = "alloc"))]
+                let tag = ChaCha20Poly1305::new(cipher.into())
                     .encrypt_inout_detached((&nonce_bytes).into(), aad, payload.into())
                     .map_err(|_| CryptoError::EncryptFailed)?;
                 Ok(tag.into())
@@ -503,6 +520,72 @@ impl PacketKey {
     /// # Errors
     ///
     /// Returns [`CryptoError::DecryptFailed`] if tag verification fails.
+    fn decrypt_pure(
+        &self,
+        nonce_bytes: &[u8; AEAD_IV_LEN],
+        aad: &[u8],
+        payload: &mut [u8],
+        tag: &[u8; AEAD_TAG_LEN],
+    ) -> Result<(), CryptoError> {
+        match &self.kind {
+            PacketKeyKind::Aes128Gcm(cipher) => {
+                #[cfg(feature = "alloc")]
+                {
+                    cipher
+                        .decrypt_inout_detached(nonce_bytes.into(), aad, payload.into(), tag.into())
+                        .map_err(|_| CryptoError::DecryptFailed)
+                }
+                #[cfg(not(feature = "alloc"))]
+                {
+                    Aes128Gcm::new(cipher.into())
+                        .decrypt_inout_detached(nonce_bytes.into(), aad, payload.into(), tag.into())
+                        .map_err(|_| CryptoError::DecryptFailed)
+                }
+            }
+            PacketKeyKind::Aes256Gcm(cipher) => {
+                #[cfg(feature = "alloc")]
+                {
+                    cipher
+                        .decrypt_inout_detached(nonce_bytes.into(), aad, payload.into(), tag.into())
+                        .map_err(|_| CryptoError::DecryptFailed)
+                }
+                #[cfg(not(feature = "alloc"))]
+                {
+                    Aes256Gcm::new(cipher.into())
+                        .decrypt_inout_detached(nonce_bytes.into(), aad, payload.into(), tag.into())
+                        .map_err(|_| CryptoError::DecryptFailed)
+                }
+            }
+            PacketKeyKind::ChaCha20Poly1305(cipher) => {
+                #[cfg(feature = "alloc")]
+                {
+                    cipher
+                        .decrypt_inout_detached(nonce_bytes.into(), aad, payload.into(), tag.into())
+                        .map_err(|_| CryptoError::DecryptFailed)
+                }
+                #[cfg(not(feature = "alloc"))]
+                {
+                    ChaCha20Poly1305::new(cipher.into())
+                        .decrypt_inout_detached(nonce_bytes.into(), aad, payload.into(), tag.into())
+                        .map_err(|_| CryptoError::DecryptFailed)
+                }
+            }
+            #[cfg(all(
+                feature = "hw-crypto",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            PacketKeyKind::HwAes128Gcm(_)
+            | PacketKeyKind::HwAes256Gcm(_)
+            | PacketKeyKind::HwChaCha20Poly1305(_) => unreachable!(),
+        }
+    }
+
+    /// Decrypts and authenticates `payload` in place for multipath `path_id` and `packet_number`,
+    /// preserving `payload` unchanged if tag verification fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CryptoError::DecryptFailed`] if tag verification fails.
     pub fn decrypt_in_place_for_path(
         &self,
         path_id: u32,
@@ -513,15 +596,11 @@ impl PacketKey {
     ) -> Result<(), CryptoError> {
         let nonce_bytes = self.nonce_for_path(path_id, packet_number);
         match &self.kind {
-            PacketKeyKind::Aes128Gcm(cipher) => cipher
-                .decrypt_inout_detached((&nonce_bytes).into(), aad, payload.into(), tag.into())
-                .map_err(|_| CryptoError::DecryptFailed),
-            PacketKeyKind::Aes256Gcm(cipher) => cipher
-                .decrypt_inout_detached((&nonce_bytes).into(), aad, payload.into(), tag.into())
-                .map_err(|_| CryptoError::DecryptFailed),
-            PacketKeyKind::ChaCha20Poly1305(cipher) => cipher
-                .decrypt_inout_detached((&nonce_bytes).into(), aad, payload.into(), tag.into())
-                .map_err(|_| CryptoError::DecryptFailed),
+            PacketKeyKind::Aes128Gcm(_)
+            | PacketKeyKind::Aes256Gcm(_)
+            | PacketKeyKind::ChaCha20Poly1305(_) => {
+                self.decrypt_pure(&nonce_bytes, aad, payload, tag)
+            }
             #[cfg(all(
                 feature = "hw-crypto",
                 any(target_arch = "x86_64", target_arch = "aarch64")
@@ -582,15 +661,11 @@ impl PacketKey {
     ) -> Result<(), CryptoError> {
         let nonce_bytes = self.nonce_for_path(path_id, packet_number);
         match &self.kind {
-            PacketKeyKind::Aes128Gcm(cipher) => cipher
-                .decrypt_inout_detached((&nonce_bytes).into(), aad, payload.into(), tag.into())
-                .map_err(|_| CryptoError::DecryptFailed),
-            PacketKeyKind::Aes256Gcm(cipher) => cipher
-                .decrypt_inout_detached((&nonce_bytes).into(), aad, payload.into(), tag.into())
-                .map_err(|_| CryptoError::DecryptFailed),
-            PacketKeyKind::ChaCha20Poly1305(cipher) => cipher
-                .decrypt_inout_detached((&nonce_bytes).into(), aad, payload.into(), tag.into())
-                .map_err(|_| CryptoError::DecryptFailed),
+            PacketKeyKind::Aes128Gcm(_)
+            | PacketKeyKind::Aes256Gcm(_)
+            | PacketKeyKind::ChaCha20Poly1305(_) => {
+                self.decrypt_pure(&nonce_bytes, aad, payload, tag)
+            }
             #[cfg(all(
                 feature = "hw-crypto",
                 any(target_arch = "x86_64", target_arch = "aarch64")
