@@ -454,3 +454,132 @@ fn lossy_link_bbrv3_and_quinn_cubic_both_complete_cleanly() {
     }
     assert_eq!(q_recv, payload);
 }
+
+#[test]
+fn wan_20ms_high_bdp_exceeds_legacy_128_packet_ceiling() {
+    // 4 MiB over a clean 20 ms RTT link on default `Connection<4, 64>`: previously capped at ~74 Mbps
+    // due to fixed 128-packet tracking arrays; dynamic O(1) ring unlocks >150 Mbps WAN BDP.
+    let payload: Vec<u8> = (0usize..(4 * 1024 * 1024))
+        .map(|i| ((i.wrapping_mul(37) ^ (i >> 5)) & 0xff) as u8)
+        .collect();
+    let pool: Box<SlabPool<256, 2048>> = SlabPool::new_boxed();
+    let (c_tls_cfg, s_tls_cfg) = build_qrs_tls();
+    let c_cid = ConnectionId::try_from_slice(b"wanclnt0").expect("cid");
+    let s_cid = ConnectionId::try_from_slice(b"wansrvr0").expect("cid");
+    let mut now_us = 1_000u64;
+
+    let c_cfg = ConnectionConfig::new(Role::Client, QuicVersion::V1, c_cid, s_cid)
+        .with_external_tls()
+        .with_high_throughput_profile()
+        .with_stream_buf_capacity(2 * 1024 * 1024);
+    let s_cfg = ConnectionConfig::new(Role::Server, QuicVersion::V1, s_cid, c_cid)
+        .with_external_tls()
+        .with_high_throughput_profile()
+        .with_stream_buf_capacity(2 * 1024 * 1024);
+
+    let mut client: Box<QrsConnection<4, 64>> = Box::new(
+        QrsConnection::new(c_cfg, s_cid, InstantNs::from_nanos(now_us * 1000)).expect("c"),
+    );
+    let mut server: Box<QrsConnection<4, 64>> = Box::new(
+        QrsConnection::new(s_cfg, s_cid, InstantNs::from_nanos(now_us * 1000)).expect("s"),
+    );
+    let mut c_tls = TlsSession::new_client(
+        &c_tls_cfg,
+        QuicVersion::V1,
+        ServerName::try_from("localhost").expect("sni"),
+        client.config().local_transport_params,
+    )
+    .expect("c tls");
+    let mut s_tls = TlsSession::new_server(
+        &s_tls_cfg,
+        QuicVersion::V1,
+        server.config().local_transport_params,
+    )
+    .expect("s tls");
+
+    type PacketQueue = BinaryHeap<Reverse<(u64, u64, bool, Vec<u8>)>>;
+    let mut q: PacketQueue = BinaryHeap::new();
+    let mut seq = 0u64;
+    let mut stream_id: Option<StreamId> = None;
+    let mut sent_off = 0usize;
+    let mut recv_buf = Vec::with_capacity(payload.len());
+    let mut scratch = vec![0u8; 64 * 1024];
+    let mut start_us = 0u64;
+
+    for _ in 0..80_000 {
+        let now_ns = InstantNs::from_nanos(now_us * 1000);
+        let _ = c_tls.drive(&mut client);
+        let _ = s_tls.drive(&mut server);
+
+        if client.state() == ConnectionState::Established && stream_id.is_none() {
+            stream_id = Some(
+                client
+                    .open_stream(StreamDirection::Unidirectional)
+                    .expect("open"),
+            );
+            start_us = now_us;
+        }
+        if let Some(sid) = stream_id
+            && sent_off < payload.len()
+        {
+            let end = (sent_off + 64 * 1024).min(payload.len());
+            if let Ok(n) = client.stream_write(sid, &payload[sent_off..end], end == payload.len()) {
+                sent_off += n;
+            }
+        }
+        for (to_srv, conn) in [(true, &mut *client), (false, &mut *server)] {
+            for _ in 0..128 {
+                let Ok(Some(tx)) = conn.poll_transmit(&pool, now_ns) else {
+                    break;
+                };
+                let bytes = pool.view(tx.buf).expect("v")[..usize::from(tx.len)].to_vec();
+                let _ = pool.release(tx.buf);
+                seq += 1;
+                q.push(Reverse((now_us + 10_000, seq, to_srv, bytes)));
+            }
+        }
+        while q.peek().is_some_and(|p| p.0.0 <= now_us) {
+            let Reverse((_, _, to_srv, pkt)) = q.pop().expect("pop");
+            let buf = pool.alloc().expect("alloc");
+            {
+                let mut v = pool.view_mut(buf).expect("vm");
+                v.extend_tail(pkt.len()).expect("ext").copy_from_slice(&pkt);
+            }
+            let rx = RxDatagram {
+                buf,
+                len: pkt.len() as u16,
+                path_id: 0,
+                rx_time: now_ns,
+                ecn: EcnCodepoint::NotEct,
+            };
+            if to_srv {
+                let _ = server.on_rx_datagram(&pool, rx);
+            } else {
+                let _ = client.on_rx_datagram(&pool, rx);
+            }
+        }
+        if let Some(sid) = stream_id {
+            while let Ok((n, _)) = server.read_stream(sid, &mut scratch) {
+                if n == 0 {
+                    break;
+                }
+                recv_buf.extend_from_slice(&scratch[..n]);
+            }
+        }
+        client.on_timeout(now_ns);
+        server.on_timeout(now_ns);
+        if recv_buf.len() >= payload.len() {
+            break;
+        }
+        now_us += 250;
+    }
+
+    assert_eq!(recv_buf.len(), payload.len());
+    assert_eq!(recv_buf, payload);
+    let elapsed_ms = (now_us - start_us) as f64 / 1000.0;
+    let sim_mbps = (payload.len() as f64 * 8.0 / 1_000_000.0) / (elapsed_ms / 1000.0);
+    assert!(
+        sim_mbps > 150.0,
+        "20 ms RTT high-BDP WAN goodput ({sim_mbps:.2} Mbps in {elapsed_ms:.1} ms) must exceed 150 Mbps"
+    );
+}

@@ -91,12 +91,12 @@ fn build_tls_pair(
     (c, s)
 }
 
-fn build_quinn_configs(use_bbr: bool) -> (QuinnClientConfig, QuinnServerConfig) {
+fn build_quinn_configs(use_bbr: bool, stream_win: u32) -> (QuinnClientConfig, QuinnServerConfig) {
     let (c_tls, s_tls) = build_tls_pair(Arc::new(rustls::crypto::ring::default_provider()));
     let mut tp = TransportConfig::default();
-    tp.stream_receive_window(QuinnVarInt::from_u32(256 * 1024));
-    tp.receive_window(QuinnVarInt::from_u32(2 * 1024 * 1024));
-    tp.send_window(2 * 1024 * 1024);
+    tp.stream_receive_window(QuinnVarInt::from_u32(stream_win));
+    tp.receive_window(QuinnVarInt::from_u32(stream_win.max(2 * 1024 * 1024)));
+    tp.send_window(u64::from(stream_win.max(2 * 1024 * 1024)));
     if use_bbr {
         tp.congestion_controller_factory(Arc::new(BbrConfig::default()));
     } else {
@@ -121,7 +121,7 @@ type QrsPair = (
     TlsSession,
 );
 
-fn build_qrs_pair(c_cid: &[u8], s_cid: &[u8], now0: InstantNs) -> QrsPair {
+fn build_qrs_pair(c_cid: &[u8], s_cid: &[u8], now0: InstantNs, stream_win: usize) -> QrsPair {
     #[cfg(feature = "hw-crypto")]
     let provider = Arc::new(hardware_accelerated_quic_provider_for_suite(
         CipherSuite::Aes128GcmSha256,
@@ -135,10 +135,12 @@ fn build_qrs_pair(c_cid: &[u8], s_cid: &[u8], now0: InstantNs) -> QrsPair {
     let s_cid = ConnectionId::try_from_slice(s_cid).expect("cid");
     let c_cfg = ConnectionConfig::new(Role::Client, QuicVersion::V1, c_cid, s_cid)
         .with_external_tls()
-        .with_high_throughput_profile();
+        .with_high_throughput_profile()
+        .with_stream_buf_capacity(stream_win);
     let s_cfg = ConnectionConfig::new(Role::Server, QuicVersion::V1, s_cid, c_cid)
         .with_external_tls()
-        .with_high_throughput_profile();
+        .with_high_throughput_profile()
+        .with_stream_buf_capacity(stream_win);
     let client = Box::new(QrsConnection::new(c_cfg, s_cid, now0).expect("client"));
     let server = Box::new(QrsConnection::new(s_cfg, s_cid, now0).expect("server"));
     let c_tls = TlsSession::new_client(
@@ -193,7 +195,7 @@ fn bench_qrs_localhost(payload: &[u8]) -> BenchResult {
         CompletionDriver::bind(IoConfig::new(loopback)).expect("bind s");
     let (c_addr, s_addr) = (c_drv.local_addr(), s_drv.local_addr());
     let (mut client, mut server, mut c_tls, mut s_tls) =
-        build_qrs_pair(b"qrs_clnt", b"qrs_srvr", monotonic_now_ns());
+        build_qrs_pair(b"qrs_clnt", b"qrs_srvr", monotonic_now_ns(), 262_144);
 
     let mut ev_buf = Vec::with_capacity(64);
     let mut stream_id: Option<StreamId> = None;
@@ -344,7 +346,7 @@ fn bench_quinn_localhost(payload: &[u8], use_bbr: bool, label: &'static str) -> 
     s_sock.set_nonblocking(true).expect("nb");
     let s_addr = s_sock.local_addr().expect("s addr");
 
-    let (c_cfg, s_cfg) = build_quinn_configs(use_bbr);
+    let (c_cfg, s_cfg) = build_quinn_configs(use_bbr, 256 * 1024);
     let mut c_ep = Endpoint::new(Arc::new(EndpointConfig::default()), None, false, None);
     let mut s_ep = Endpoint::new(
         Arc::new(EndpointConfig::default()),
@@ -490,13 +492,20 @@ impl LossyChannel {
     }
 }
 
-fn bench_qrs_lossy(payload: &[u8], one_way_us: u64, loss_permille: u32) -> BenchResult {
+fn bench_qrs_lossy(
+    payload: &[u8],
+    one_way_us: u64,
+    loss_permille: u32,
+    stream_win: usize,
+    label: &'static str,
+) -> BenchResult {
     let pool: Box<SlabPool<256, 2048>> = SlabPool::new_boxed();
     let mut now_us = 1_000u64;
     let (mut client, mut server, mut c_tls, mut s_tls) = build_qrs_pair(
         b"lossclnt",
         b"losssrvr",
         InstantNs::from_nanos(now_us * 1000),
+        stream_win,
     );
 
     let mut ch = LossyChannel::new(one_way_us, loss_permille, 0x1234_5678_9abc_def0);
@@ -531,7 +540,7 @@ fn bench_qrs_lossy(payload: &[u8], one_way_us: u64, loss_permille: u32) -> Bench
         }
 
         for (to_srv, conn) in [(true, &mut *client), (false, &mut *server)] {
-            for _ in 0..32 {
+            for _ in 0..128 {
                 let Ok(Some(tx)) = conn.poll_transmit(&pool, now_ns) else {
                     break;
                 };
@@ -582,7 +591,7 @@ fn bench_qrs_lossy(payload: &[u8], one_way_us: u64, loss_permille: u32) -> Bench
     assert_eq!(recv_buf.len(), payload.len());
     assert_eq!(fnv1a(&recv_buf), fnv1a(payload));
     BenchResult {
-        label: "quic-rs BBRv3 (2% loss, 20ms RTT)",
+        label,
         bytes: payload.len(),
         elapsed_ms: wall_start.elapsed().as_secs_f64() * 1000.0,
         sim_ms: (now_us - start_us) as f64 / 1000.0,
@@ -595,10 +604,11 @@ fn bench_quinn_lossy(
     payload: &[u8],
     one_way_us: u64,
     loss_permille: u32,
+    stream_win: u32,
     use_bbr: bool,
     label: &'static str,
 ) -> BenchResult {
-    let (c_cfg, s_cfg) = build_quinn_configs(use_bbr);
+    let (c_cfg, s_cfg) = build_quinn_configs(use_bbr, stream_win);
     let mut c_ep = Endpoint::new(Arc::new(EndpointConfig::default()), None, false, None);
     let mut s_ep = Endpoint::new(
         Arc::new(EndpointConfig::default()),
@@ -756,11 +766,18 @@ fn main() {
     let lossy_payload = make_payload(1024 * 1024);
     println!("\n=== 2. Deterministic Lossy Network (1 MiB, 2% random drop, 20 ms RTT) ===");
     for res in [
-        bench_qrs_lossy(&lossy_payload, 10_000, 20),
+        bench_qrs_lossy(
+            &lossy_payload,
+            10_000,
+            20,
+            262_144,
+            "quic-rs BBRv3 (2% loss, 20ms RTT)",
+        ),
         bench_quinn_lossy(
             &lossy_payload,
             10_000,
             20,
+            256 * 1024,
             false,
             "quinn-proto Cubic (2% loss, 20ms RTT)",
         ),
@@ -768,6 +785,7 @@ fn main() {
             &lossy_payload,
             10_000,
             20,
+            256 * 1024,
             true,
             "quinn-proto BBR (2% loss, 20ms RTT)",
         ),
@@ -782,7 +800,43 @@ fn main() {
         );
     }
 
-    println!("\n=== 3. QUIC AEAD Packet Protection (1400B in-place enc+dec, 64K packets) ===");
+    let wan_payload = make_payload(4 * 1024 * 1024);
+    println!("\n=== 3. High-BDP Clean WAN (4 MiB, 0% loss, 20 ms RTT, 2 MiB window) ===");
+    for res in [
+        bench_qrs_lossy(
+            &wan_payload,
+            10_000,
+            0,
+            2 * 1024 * 1024,
+            "quic-rs BBRv3 (0% loss, 20ms RTT, 2MiB win)",
+        ),
+        bench_quinn_lossy(
+            &wan_payload,
+            10_000,
+            0,
+            2 * 1024 * 1024,
+            false,
+            "quinn-proto Cubic (0% loss, 20ms RTT, 2MiB win)",
+        ),
+        bench_quinn_lossy(
+            &wan_payload,
+            10_000,
+            0,
+            2 * 1024 * 1024,
+            true,
+            "quinn-proto BBR (0% loss, 20ms RTT, 2MiB win)",
+        ),
+    ] {
+        println!(
+            "  {:<50} | sim={:>7.1} ms | goodput={:>6.2} Mbps | pkts={}",
+            res.label,
+            res.sim_ms,
+            res.sim_mbps(),
+            res.packets_sent,
+        );
+    }
+
+    println!("\n=== 4. QUIC AEAD Packet Protection (1400B in-place enc+dec, 64K packets) ===");
     let aes_pure = PacketKey::new_aes_128_gcm_pure_rust([0x11; 16], [0x22; 12]);
     let aes_active = PacketKey::new_aes_128_gcm([0x11; 16], [0x22; 12]);
     let chacha_pure = PacketKey::new_chacha20_poly1305_pure_rust([0x33; 32], [0x44; 12]);
