@@ -62,5 +62,13 @@ ci-privileged:
         sudo -n "$bin" --nocapture; \
     done
 
+# Check cargo-fuzz harnesses compile cleanly
+fuzz-check:
+    {{raw_cargo}} check --manifest-path fuzz/Cargo.toml
+
+# Run localhost + lossy-link BBRv3 benchmark against quinn-proto
+bench:
+    {{raw_cargo}} run --release -p quic-interop --example bench_vs_quinn
+
 # Full local CI parity gate
-ci: fmt lint test doctest no-std-check wasm-check features doc pure-rust-check
+ci: fmt lint test doctest no-std-check wasm-check features doc pure-rust-check fuzz-check
