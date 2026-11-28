@@ -1,0 +1,160 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            rust:
+              - 'Cargo.toml'
+              - 'crates/**'
+              - 'rustfmt.toml'
+              - 'Justfile'
+              - '.github/workflows/ci.yml'
+
+  rust-linux:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: rui314/setup-wild@v1
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@nextest
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - run: cargo nextest run --workspace --all-features --no-fail-fast -j num-cpus
+      - run: cargo test --workspace --exclude quic-interop --all-features --doc
+      - name: Verify zero C/BoringSSL dependencies in production crates
+        run: |
+          ! cargo tree --workspace --exclude quic-interop --all-features \
+            | grep -E '(^|[[:space:]])(boring|openssl|aws-lc|ring|cc|cmake) v'
+
+  rust-windows:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@nextest
+      - run: cargo clippy --workspace --exclude quic-interop --all-targets --all-features -- -D warnings
+      - run: cargo nextest run --workspace --exclude quic-interop --all-features --no-fail-fast -j num-cpus
+
+  privileged-linux-kernel:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Ensure iproute2 and jq are installed
+        run: |
+          if ! command -v ip >/dev/null || ! command -v tc >/dev/null || ! command -v jq >/dev/null; then
+            sudo apt-get update && sudo apt-get install -y iproute2 jq
+          fi
+      - name: Run privileged Linux eBPF & SO_TXTIME tests
+        run: |
+          for target in "--lib" "--test kernel_ebpf_reuseport" "--test kernel_so_txtime" "--test localhost_uring"; do
+            bin=$(cargo test -p quic-uring $target --no-run --message-format=json \
+              | jq -r 'select(.executable != null) | .executable' | tail -n 1)
+            sudo -n "$bin" --nocapture
+          done
+
+  no-std-and-features:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv7em-none-eabihf, wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@cargo-hack
+      - run: cargo check -p quic-buf -p quic-crypto -p quic-lb -p quic-core --target thumbv7em-none-eabihf --no-default-features
+      - run: cargo check -p quic-buf -p quic-crypto -p quic-lb -p quic-core -p quic-h3 -p quic-wt -p quic-masque --target wasm32-unknown-unknown --no-default-features
+      - run: cargo hack check --workspace --feature-powerset --depth 1
+      - env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --all-features --no-deps
+
+  msrv:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --workspace --all-targets --all-features
+
+  miri:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo +nightly miri test -p quic-buf --all-features
+      - env:
+          MIRIFLAGS: -Zmiri-tree-borrows
+        run: cargo +nightly miri test -p quic-buf --all-features
+      - run: cargo +nightly miri test -p quic-uring --lib -- --skip linux_sk_reuseport_ebpf
+      - env:
+          MIRIFLAGS: -Zmiri-tree-borrows
+        run: cargo +nightly miri test -p quic-uring --lib -- --skip linux_sk_reuseport_ebpf
+
+  alls-green:
+    if: always()
+    needs:
+      - changes
+      - rust-linux
+      - rust-windows
+      - privileged-linux-kernel
+      - no-std-and-features
+      - msrv
+      - miri
+    runs-on: ubuntu-latest
+    steps:
+      - uses: re-actors/alls-green@release/v1
+        with:
+          allowed-skips: rust-linux, rust-windows, privileged-linux-kernel, no-std-and-features, msrv, miri
+          jobs: ${{ toJSON(needs) }}
