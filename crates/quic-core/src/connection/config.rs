@@ -117,8 +117,12 @@ pub struct ConnectionConfig {
     /// Enable active RFC 8899 DPLPMTUD MTU probing (default `false` in compact mode, `true` in high-throughput).
     pub enable_pmtud: bool,
     /// Automatically negotiate `draft-ietf-quic-ack-frequency` once peer transport parameters
-    /// advertise `min_ack_delay` (default `false` in compact mode, `true` in high-throughput).
+    /// Advertise `min_ack_delay` (default `false` in compact mode, `true` in high-throughput).
     pub enable_ack_frequency: bool,
+    /// Maximum unacknowledged 1-RTT packets tracked per path (`0` defaults to the compile-time
+    /// `MAX_INFLIGHT` type parameter; set to `4096` by [`Self::with_high_throughput_profile`]).
+    /// Clamped to `MAX_INFLIGHT` in zero-`alloc` `#![no_std]` builds.
+    pub max_inflight_packets: usize,
 }
 
 impl ConnectionConfig {
@@ -162,6 +166,7 @@ impl ConnectionConfig {
             initial_token_len: 0,
             enable_pmtud: false,
             enable_ack_frequency: false,
+            max_inflight_packets: 0,
         }
     }
 
@@ -207,6 +212,7 @@ impl ConnectionConfig {
         self.local_transport_params.max_datagram_frame_size = Some(eff_dgram);
         self.local_transport_params.min_ack_delay_us = Some(1_000);
         self.enable_ack_frequency = true;
+        self.max_inflight_packets = 4096;
         self
     }
 
@@ -217,6 +223,13 @@ impl ConnectionConfig {
         let len = token.len().min(crate::packet_special::MAX_RETRY_TOKEN_LEN);
         self.initial_token[..len].copy_from_slice(&token[..len]);
         self.initial_token_len = len as u8;
+        self
+    }
+
+    /// Enables or disables `draft-ietf-quic-ack-frequency` negotiation.
+    #[must_use]
+    pub const fn with_max_inflight_packets(mut self, max_inflight: usize) -> Self {
+        self.max_inflight_packets = if max_inflight == 0 { 1 } else { max_inflight };
         self
     }
 
@@ -328,6 +341,27 @@ impl ConnectionConfig {
                 65_535
             } else {
                 self.max_datagram_payload
+            }
+        }
+    }
+
+    /// Effective per-path 1-RTT in-flight packet tracking capacity honoring the active feature set.
+    #[must_use]
+    pub const fn effective_max_inflight<const MAX_INFLIGHT: usize>(&self) -> usize {
+        #[cfg(not(feature = "alloc"))]
+        {
+            if self.max_inflight_packets > 0 && self.max_inflight_packets < MAX_INFLIGHT {
+                self.max_inflight_packets
+            } else {
+                MAX_INFLIGHT
+            }
+        }
+        #[cfg(feature = "alloc")]
+        {
+            if self.max_inflight_packets == 0 {
+                MAX_INFLIGHT
+            } else {
+                self.max_inflight_packets
             }
         }
     }

@@ -1,7 +1,7 @@
 //! Per-space sent-frame metadata and `draft-ietf-quic-multipath` per-path 1-RTT packet number spaces.
 
 #[cfg(feature = "alloc")]
-use alloc::vec::Vec;
+use alloc::{collections::VecDeque, vec::Vec};
 
 use crate::connection::queue::RxAckTracker;
 use crate::multipath::PathId;
@@ -239,21 +239,65 @@ impl SentPacketFrames {
 ///
 /// Parallel arrays avoid 7 bytes of per-entry tail padding from `ctrl_flags` and `occupied`,
 /// keeping `Connection<2, 32>` strictly within the 32 KiB embedded SRAM budget.
+/// Under `alloc`, uses an O(1) `VecDeque` ring keyed by `packet_number - base_pn` + sparse overflow.
 #[derive(Debug)]
 pub(super) struct SentFrameLog<const MAX_INFLIGHT: usize> {
+    #[cfg(not(feature = "alloc"))]
     packet_numbers: [u64; MAX_INFLIGHT],
+    #[cfg(not(feature = "alloc"))]
     primaries: [Option<SentFrameTag>; MAX_INFLIGHT],
+    #[cfg(not(feature = "alloc"))]
     ctrl_flags: [u8; MAX_INFLIGHT],
+    #[cfg(not(feature = "alloc"))]
     occupied: [bool; MAX_INFLIGHT],
+    #[cfg(feature = "alloc")]
+    ring: VecDeque<Option<(Option<SentFrameTag>, u8)>>,
+    #[cfg(feature = "alloc")]
+    base_pn: u64,
+    #[cfg(feature = "alloc")]
+    overflow: Vec<(u64, Option<SentFrameTag>, u8)>,
+    #[cfg(feature = "alloc")]
+    count: usize,
+    #[cfg(feature = "alloc")]
+    max_cap: usize,
 }
 
 impl<const MAX_INFLIGHT: usize> SentFrameLog<MAX_INFLIGHT> {
     pub(super) const fn new() -> Self {
+        Self::with_capacity(MAX_INFLIGHT)
+    }
+
+    pub(super) const fn with_capacity(max_inflight: usize) -> Self {
+        #[cfg(not(feature = "alloc"))]
+        let _ = max_inflight;
         Self {
+            #[cfg(not(feature = "alloc"))]
             packet_numbers: [0; MAX_INFLIGHT],
+            #[cfg(not(feature = "alloc"))]
             primaries: [None; MAX_INFLIGHT],
+            #[cfg(not(feature = "alloc"))]
             ctrl_flags: [0; MAX_INFLIGHT],
+            #[cfg(not(feature = "alloc"))]
             occupied: [false; MAX_INFLIGHT],
+            #[cfg(feature = "alloc")]
+            ring: VecDeque::new(),
+            #[cfg(feature = "alloc")]
+            base_pn: 0,
+            #[cfg(feature = "alloc")]
+            overflow: Vec::new(),
+            #[cfg(feature = "alloc")]
+            count: 0,
+            #[cfg(feature = "alloc")]
+            max_cap: if max_inflight == 0 { 1 } else { max_inflight },
+        }
+    }
+
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn trim_front(&mut self) {
+        while matches!(self.ring.front(), Some(None)) {
+            let _ = self.ring.pop_front();
+            self.base_pn = self.base_pn.saturating_add(1);
         }
     }
 
@@ -261,16 +305,55 @@ impl<const MAX_INFLIGHT: usize> SentFrameLog<MAX_INFLIGHT> {
         if rec.is_empty() {
             return None;
         }
-        for i in 0..MAX_INFLIGHT {
-            if !self.occupied[i] {
-                self.packet_numbers[i] = rec.packet_number;
-                self.primaries[i] = rec.primary;
-                self.ctrl_flags[i] = rec.ctrl_flags;
-                self.occupied[i] = true;
-                return Some(i);
+        #[cfg(not(feature = "alloc"))]
+        {
+            for i in 0..MAX_INFLIGHT {
+                if !self.occupied[i] {
+                    self.packet_numbers[i] = rec.packet_number;
+                    self.primaries[i] = rec.primary;
+                    self.ctrl_flags[i] = rec.ctrl_flags;
+                    self.occupied[i] = true;
+                    return Some(i);
+                }
             }
+            None
         }
-        None
+        #[cfg(feature = "alloc")]
+        {
+            if self.count >= self.max_cap {
+                return None;
+            }
+            self.trim_front();
+            let entry = (rec.primary, rec.ctrl_flags);
+            if self.ring.is_empty() {
+                self.base_pn = rec.packet_number;
+                self.ring.push_back(Some(entry));
+            } else if let Some(off_u64) = rec.packet_number.checked_sub(self.base_pn) {
+                let gap_limit = self.max_cap.saturating_mul(2).max(64);
+                if let Ok(off) = usize::try_from(off_u64)
+                    && off <= gap_limit
+                {
+                    if off < self.ring.len() {
+                        if self.ring[off].is_none() {
+                            self.ring[off] = Some(entry);
+                        } else {
+                            self.overflow.push((rec.packet_number, entry.0, entry.1));
+                        }
+                    } else {
+                        while self.ring.len() < off {
+                            self.ring.push_back(None);
+                        }
+                        self.ring.push_back(Some(entry));
+                    }
+                } else {
+                    self.overflow.push((rec.packet_number, entry.0, entry.1));
+                }
+            } else {
+                self.overflow.push((rec.packet_number, entry.0, entry.1));
+            }
+            self.count += 1;
+            Some(0)
+        }
     }
 
     pub(super) fn take(&mut self, packet_number: u64) -> Option<SentPacketFrames> {
@@ -278,26 +361,77 @@ impl<const MAX_INFLIGHT: usize> SentFrameLog<MAX_INFLIGHT> {
     }
 
     fn take_with_slot(&mut self, packet_number: u64) -> Option<(usize, SentPacketFrames)> {
-        for i in 0..MAX_INFLIGHT {
-            if self.occupied[i] && self.packet_numbers[i] == packet_number {
-                self.occupied[i] = false;
+        #[cfg(not(feature = "alloc"))]
+        {
+            for i in 0..MAX_INFLIGHT {
+                if self.occupied[i] && self.packet_numbers[i] == packet_number {
+                    self.occupied[i] = false;
+                    return Some((
+                        i,
+                        SentPacketFrames {
+                            packet_number: self.packet_numbers[i],
+                            primary: self.primaries[i],
+                            extra_streams: [StreamFrameTag::EMPTY; MAX_EXTRA_STREAM_TAGS],
+                            extra_stream_count: 0,
+                            ctrl_flags: self.ctrl_flags[i],
+                        },
+                    ));
+                }
+            }
+            None
+        }
+        #[cfg(feature = "alloc")]
+        {
+            if let Some(off_u64) = packet_number.checked_sub(self.base_pn)
+                && let Ok(off) = usize::try_from(off_u64)
+                && off < self.ring.len()
+                && let Some((primary, ctrl_flags)) = self.ring[off].take()
+            {
+                self.count = self.count.saturating_sub(1);
+                self.trim_front();
                 return Some((
-                    i,
+                    0,
                     SentPacketFrames {
-                        packet_number: self.packet_numbers[i],
-                        primary: self.primaries[i],
+                        packet_number,
+                        primary,
                         extra_streams: [StreamFrameTag::EMPTY; MAX_EXTRA_STREAM_TAGS],
                         extra_stream_count: 0,
-                        ctrl_flags: self.ctrl_flags[i],
+                        ctrl_flags,
                     },
                 ));
             }
+            if let Some(pos) = self
+                .overflow
+                .iter()
+                .position(|&(pn, _, _)| pn == packet_number)
+            {
+                let (pn, primary, ctrl_flags) = self.overflow.swap_remove(pos);
+                self.count = self.count.saturating_sub(1);
+                return Some((
+                    0,
+                    SentPacketFrames {
+                        packet_number: pn,
+                        primary,
+                        extra_streams: [StreamFrameTag::EMPTY; MAX_EXTRA_STREAM_TAGS],
+                        extra_stream_count: 0,
+                        ctrl_flags,
+                    },
+                ));
+            }
+            None
         }
-        None
     }
 
     pub(super) fn clear(&mut self) {
+        #[cfg(not(feature = "alloc"))]
         self.occupied.fill(false);
+        #[cfg(feature = "alloc")]
+        {
+            self.ring.clear();
+            self.overflow.clear();
+            self.base_pn = 0;
+            self.count = 0;
+        }
     }
 }
 
@@ -322,9 +456,14 @@ pub(super) struct AppFrameLog<const MAX_INFLIGHT: usize> {
 }
 
 impl<const MAX_INFLIGHT: usize> AppFrameLog<MAX_INFLIGHT> {
+    #[allow(dead_code, reason = "used in no_std and unit tests")]
     pub(super) const fn new() -> Self {
+        Self::with_capacity(MAX_INFLIGHT)
+    }
+
+    pub(super) const fn with_capacity(max_inflight: usize) -> Self {
         Self {
-            base: SentFrameLog::new(),
+            base: SentFrameLog::with_capacity(max_inflight),
             #[cfg(feature = "alloc")]
             extra_streams: Vec::new(),
             #[cfg(not(feature = "alloc"))]
@@ -461,12 +600,17 @@ pub(super) struct AppPathSpace<const MAX_INFLIGHT: usize> {
 }
 
 impl<const MAX_INFLIGHT: usize> AppPathSpace<MAX_INFLIGHT> {
+    #[allow(dead_code, reason = "retained for no_std / tests")]
     pub(super) const fn new(path_id: PathId) -> Self {
+        Self::new_with_capacity(path_id, MAX_INFLIGHT)
+    }
+
+    pub(super) const fn new_with_capacity(path_id: PathId, max_inflight: usize) -> Self {
         Self {
             path_id,
             next_pn: 0,
-            sent: SentPacketTracker::new(),
-            frames: AppFrameLog::new(),
+            sent: SentPacketTracker::with_capacity(max_inflight),
+            frames: AppFrameLog::with_capacity(max_inflight),
             rx_acks: RxAckTracker::new(),
             pto_probe: false,
             last_peer_ecn_ce: 0,
