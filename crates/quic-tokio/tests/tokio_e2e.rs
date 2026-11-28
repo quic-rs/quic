@@ -277,3 +277,87 @@ async fn tokio_rapid_command_bursts_drop_churn_and_poll_udp_fallback() {
     fb_srv_task.await.expect("fb srv task");
     fb_client.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tokio_bounded_backpressure_halts_sender_and_resumes_on_read() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let (client_tls, server_tls) = build_test_tls_configs(&[b"h3"], None);
+    let server = QuicEndpoint::server(EndpointConfig::new(localhost_ephemeral()), server_tls)
+        .expect("start server");
+    let server_addr = server.local_addr();
+    let client = QuicEndpoint::client(EndpointConfig::new(localhost_ephemeral()), client_tls)
+        .expect("start client");
+
+    let payload: Vec<u8> = (0usize..(2 * 1024 * 1024))
+        .map(|i| ((i.wrapping_mul(43) ^ (i >> 4)) & 0xff) as u8)
+        .collect();
+    let expected = payload.clone();
+
+    let (recv_ready_tx, recv_ready_rx) = tokio::sync::oneshot::channel();
+    let srv_task = tokio::spawn(async move {
+        let conn = server.accept().await.expect("accept");
+        let (_send, recv) = conn.accept_bi().await.expect("accept bi");
+        let _ = recv_ready_tx.send((server, conn, recv));
+    });
+
+    let c_conn = client
+        .connect(
+            server_addr,
+            ServerName::try_from("quic-rs.test").expect("sni"),
+        )
+        .await
+        .expect("connect");
+    let (mut send, _recv) = c_conn.open_bi().await.expect("open_bi");
+
+    let sent_bytes = Arc::new(AtomicUsize::new(0));
+    let sender_done = Arc::new(AtomicBool::new(false));
+    let sent_bytes_w = Arc::clone(&sent_bytes);
+    let sender_done_w = Arc::clone(&sender_done);
+
+    let sender_task = tokio::spawn(async move {
+        for chunk in payload.chunks(32 * 1024) {
+            send.write_all(chunk).await.expect("write chunk");
+            sent_bytes_w.fetch_add(chunk.len(), Ordering::Relaxed);
+        }
+        send.shutdown().await.expect("shutdown");
+        sender_done_w.store(true, Ordering::Release);
+    });
+
+    let (server, _s_conn, mut s_recv) = recv_ready_rx.await.expect("recv handle");
+    srv_task.await.expect("srv task");
+
+    // Do not read from `s_recv`; bounded STREAM_RECV_CAP + QUIC receive window must halt sender.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !sender_done.load(Ordering::Acquire),
+        "sender must block under bounded backpressure when receiver stops reading (sent={} B)",
+        sent_bytes.load(Ordering::Relaxed)
+    );
+
+    // Now consume all 2 MiB; RecvStream waker resumes driver drain and unblocks sender cleanly.
+    let mut got = Vec::with_capacity(expected.len());
+    let mut chunk_buf = [0u8; 32 * 1024];
+    loop {
+        let n = tokio::time::timeout(Duration::from_secs(5), s_recv.read(&mut chunk_buf))
+            .await
+            .expect("read timeout")
+            .expect("read ok");
+        if n == 0 {
+            break;
+        }
+        got.extend_from_slice(&chunk_buf[..n]);
+    }
+    tokio::time::timeout(Duration::from_secs(5), sender_task)
+        .await
+        .expect("sender resume timeout")
+        .expect("sender task ok");
+    assert!(sender_done.load(Ordering::Acquire));
+    assert_eq!(got.len(), expected.len());
+    assert_eq!(got, expected);
+
+    client.shutdown();
+    server.shutdown();
+}

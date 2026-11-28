@@ -59,7 +59,7 @@ impl From<EndpointError> for TokioQuicError {
 pub struct QuicEndpoint {
     local_addr: SocketAddr,
     cmd_tx: CmdTx,
-    accept_rx: Arc<Mutex<mpsc::UnboundedReceiver<QuicConnection>>>,
+    accept_rx: Arc<Mutex<mpsc::Receiver<QuicConnection>>>,
 }
 
 impl fmt::Debug for QuicEndpoint {
@@ -137,13 +137,14 @@ impl QuicEndpoint {
                 server_name,
                 reply: reply_tx,
             })
+            .await
             .map_err(|_| TokioQuicError::EndpointClosed)?;
         reply_rx.await.map_err(|_| TokioQuicError::EndpointClosed)?
     }
 
     /// Requests graceful shutdown of the background I/O worker thread.
     pub fn shutdown(&self) {
-        let _ = self.cmd_tx.send(Command::Shutdown);
+        let _ = self.cmd_tx.try_send(Command::Shutdown);
     }
 }
 
@@ -205,13 +206,15 @@ impl QuicConnection {
                 dir: StreamDirection::Bidirectional,
                 reply: reply_tx,
             })
+            .await
             .map_err(|_| TokioQuicError::EndpointClosed)?;
         let (stream_id, rx_chan) = reply_rx
             .await
             .map_err(|_| TokioQuicError::EndpointClosed)??;
+        let waker = Some(self.cmd_tx.waker());
         Ok((
             SendStream::new(self.handle, stream_id, self.cmd_tx.clone()),
-            RecvStream::new(stream_id, rx_chan),
+            RecvStream::new(stream_id, rx_chan, waker),
         ))
     }
 
@@ -228,6 +231,7 @@ impl QuicConnection {
                 dir: StreamDirection::Unidirectional,
                 reply: reply_tx,
             })
+            .await
             .map_err(|_| TokioQuicError::EndpointClosed)?;
         let (stream_id, _) = reply_rx
             .await
@@ -260,6 +264,7 @@ impl QuicConnection {
                 data,
                 reply: reply_tx,
             })
+            .await
             .map_err(|_| TokioQuicError::EndpointClosed)?;
         reply_rx.await.map_err(|_| TokioQuicError::EndpointClosed)?
     }
@@ -272,7 +277,7 @@ impl QuicConnection {
 
     /// Closes the connection with `error_code`.
     pub fn close(&self, error_code: VarInt) {
-        let _ = self.cmd_tx.send(Command::Close {
+        let _ = self.cmd_tx.try_send(Command::Close {
             conn: self.handle,
             error_code,
         });

@@ -1,6 +1,6 @@
 //! Dedicated per-core I/O worker thread bridging [`quic_uring::Endpoint`] and Tokio channels.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::thread;
@@ -14,9 +14,15 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use crate::stream::{RecvChunk, RecvStream, SendStream};
 use crate::{QuicConnection, TokioQuicError};
 
+const CMD_CHAN_CAP: usize = 256;
+const ACCEPT_CHAN_CAP: usize = 64;
+const STREAM_ACCEPT_CAP: usize = 64;
+const DGRAM_CHAN_CAP: usize = 128;
+const STREAM_RECV_CAP: usize = 8;
+
 #[derive(Debug)]
 struct CmdTxInner {
-    tx: Option<mpsc::UnboundedSender<Command>>,
+    tx: Option<mpsc::Sender<Command>>,
     waker: IoWaker,
 }
 
@@ -37,28 +43,50 @@ pub(crate) struct CmdTx {
 }
 
 impl CmdTx {
-    pub(crate) fn send(&self, cmd: Command) -> Result<(), mpsc::error::SendError<Command>> {
+    pub(crate) fn waker(&self) -> IoWaker {
+        self.inner.waker.clone()
+    }
+
+    pub(crate) async fn send(&self, cmd: Command) -> Result<(), mpsc::error::SendError<Command>> {
         if let Some(tx) = &self.inner.tx {
-            tx.send(cmd)?;
+            tx.send(cmd).await?;
             self.inner.waker.wake();
             Ok(())
         } else {
             Err(mpsc::error::SendError(cmd))
         }
     }
+
+    pub(crate) fn try_send(&self, cmd: Command) -> Result<(), mpsc::error::TrySendError<Command>> {
+        if let Some(tx) = &self.inner.tx {
+            tx.try_send(cmd)?;
+            self.inner.waker.wake();
+            Ok(())
+        } else {
+            Err(mpsc::error::TrySendError::Closed(cmd))
+        }
+    }
 }
 
 pub(crate) struct ConnChannels {
-    pub(crate) bi_rx: Mutex<mpsc::UnboundedReceiver<(SendStream, RecvStream)>>,
-    pub(crate) uni_rx: Mutex<mpsc::UnboundedReceiver<RecvStream>>,
-    pub(crate) dgram_rx: Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
+    pub(crate) bi_rx: Mutex<mpsc::Receiver<(SendStream, RecvStream)>>,
+    pub(crate) uni_rx: Mutex<mpsc::Receiver<RecvStream>>,
+    pub(crate) dgram_rx: Mutex<mpsc::Receiver<Vec<u8>>>,
+}
+
+struct StreamRxState {
+    tx: mpsc::Sender<RecvChunk>,
+    pending_fin: bool,
 }
 
 struct ConnState {
-    bi_tx: mpsc::UnboundedSender<(SendStream, RecvStream)>,
-    uni_tx: mpsc::UnboundedSender<RecvStream>,
-    dgram_tx: mpsc::UnboundedSender<Vec<u8>>,
-    streams: HashMap<StreamId, mpsc::UnboundedSender<RecvChunk>>,
+    bi_tx: mpsc::Sender<(SendStream, RecvStream)>,
+    uni_tx: mpsc::Sender<RecvStream>,
+    dgram_tx: mpsc::Sender<Vec<u8>>,
+    streams: HashMap<StreamId, StreamRxState>,
+    readable_streams: VecDeque<StreamId>,
+    pending_bi_accept: VecDeque<(SendStream, RecvStream)>,
+    pending_uni_accept: VecDeque<RecvStream>,
     pending_writes: Vec<PendingWrite>,
 }
 
@@ -79,8 +107,7 @@ pub(crate) enum Command {
     OpenStream {
         conn: ConnHandle,
         dir: StreamDirection,
-        reply:
-            oneshot::Sender<Result<(StreamId, mpsc::UnboundedReceiver<RecvChunk>), TokioQuicError>>,
+        reply: oneshot::Sender<Result<(StreamId, mpsc::Receiver<RecvChunk>), TokioQuicError>>,
     },
     WriteStream {
         conn: ConnHandle,
@@ -105,9 +132,9 @@ pub(crate) fn spawn_endpoint_thread(
     config: EndpointConfig,
     server_tls: Option<ServerConfig>,
     client_tls: Option<ClientConfig>,
-) -> Result<(SocketAddr, CmdTx, mpsc::UnboundedReceiver<QuicConnection>), TokioQuicError> {
-    let (cmd_tx_raw, mut cmd_rx) = mpsc::unbounded_channel::<Command>();
-    let (accept_tx, accept_rx) = mpsc::unbounded_channel::<QuicConnection>();
+) -> Result<(SocketAddr, CmdTx, mpsc::Receiver<QuicConnection>), TokioQuicError> {
+    let (cmd_tx_raw, mut cmd_rx) = mpsc::channel::<Command>(CMD_CHAN_CAP);
+    let (accept_tx, accept_rx) = mpsc::channel::<QuicConnection>(ACCEPT_CHAN_CAP);
     let (init_tx, init_rx) =
         std::sync::mpsc::sync_channel::<Result<(SocketAddr, CmdTx), TokioQuicError>>(1);
 
@@ -159,6 +186,7 @@ pub(crate) fn spawn_endpoint_thread(
                     oneshot::Sender<Result<QuicConnection, TokioQuicError>>,
                 ),
             > = HashMap::new();
+            let mut pending_accepts: VecDeque<QuicConnection> = VecDeque::new();
             let mut idle_wait = false;
 
             loop {
@@ -215,9 +243,15 @@ pub(crate) fn spawn_endpoint_thread(
                                 Command::OpenStream { conn, dir, reply } => {
                                     match endpoint.open_stream(conn, dir) {
                                         Ok(sid) => {
-                                            let (tx, rx) = mpsc::unbounded_channel();
+                                            let (tx, rx) = mpsc::channel(STREAM_RECV_CAP);
                                             if let Some(st) = conns.get_mut(&conn) {
-                                                st.streams.insert(sid, tx);
+                                                st.streams.insert(
+                                                    sid,
+                                                    StreamRxState {
+                                                        tx,
+                                                        pending_fin: false,
+                                                    },
+                                                );
                                             }
                                             let _ = reply.send(Ok((sid, rx)));
                                         }
@@ -324,7 +358,11 @@ pub(crate) fn spawn_endpoint_thread(
                                 let (qconn, state) =
                                     make_conn_channels(conn, remote, CmdTx { inner });
                                 conns.insert(conn, state);
-                                let _ = accept_tx.send(qconn);
+                                if let Err(mpsc::error::TrySendError::Full(qc)) =
+                                    accept_tx.try_send(qconn)
+                                {
+                                    pending_accepts.push_back(qc);
+                                }
                             }
                         }
                         EndpointEvent::Connected { conn } => {
@@ -344,76 +382,50 @@ pub(crate) fn spawn_endpoint_thread(
                                 let Some(inner) = cmd_tx_weak.upgrade() else {
                                     continue;
                                 };
-                                let tx = st
-                                    .streams
-                                    .entry(stream_id)
-                                    .or_insert_with(|| {
-                                        let (stx, srx) = mpsc::unbounded_channel();
-                                        let recv = RecvStream::new(stream_id, srx);
-                                        if stream_id.direction() == StreamDirection::Bidirectional {
-                                            let send =
-                                                SendStream::new(conn, stream_id, CmdTx { inner });
-                                            let _ = st.bi_tx.send((send, recv));
-                                        } else {
-                                            let _ = st.uni_tx.send(recv);
+                                if !st.streams.contains_key(&stream_id) {
+                                    let (stx, srx) = mpsc::channel(STREAM_RECV_CAP);
+                                    let cmd_tx = CmdTx { inner };
+                                    let recv =
+                                        RecvStream::new(stream_id, srx, Some(cmd_tx.waker()));
+                                    if stream_id.direction() == StreamDirection::Bidirectional {
+                                        let send = SendStream::new(conn, stream_id, cmd_tx);
+                                        if let Err(mpsc::error::TrySendError::Full(pair)) =
+                                            st.bi_tx.try_send((send, recv))
+                                        {
+                                            st.pending_bi_accept.push_back(pair);
                                         }
-                                        stx
-                                    })
-                                    .clone();
-
-                                if tx.is_closed() {
-                                    st.streams.remove(&stream_id);
-                                    let _ = endpoint.stop_sending(conn, stream_id, VarInt::ZERO);
-                                    continue;
-                                }
-
-                                let mut scratch = [0u8; 16_384];
-                                let mut remove_stream = false;
-                                loop {
-                                    match endpoint.read_stream(conn, stream_id, &mut scratch) {
-                                        Ok((n, fin)) => {
-                                            if n > 0
-                                                && tx
-                                                    .send(RecvChunk::Data(scratch[..n].to_vec()))
-                                                    .is_err()
-                                            {
-                                                remove_stream = true;
-                                                let _ = endpoint.stop_sending(
-                                                    conn,
-                                                    stream_id,
-                                                    VarInt::ZERO,
-                                                );
-                                                break;
-                                            }
-                                            if fin {
-                                                let _ = tx.send(RecvChunk::Fin);
-                                                remove_stream = true;
-                                                break;
-                                            }
-                                            if n == 0 {
-                                                break;
-                                            }
-                                        }
-                                        Err(_) => break,
+                                    } else if let Err(mpsc::error::TrySendError::Full(r)) =
+                                        st.uni_tx.try_send(recv)
+                                    {
+                                        st.pending_uni_accept.push_back(r);
                                     }
+                                    st.streams.insert(
+                                        stream_id,
+                                        StreamRxState {
+                                            tx: stx,
+                                            pending_fin: false,
+                                        },
+                                    );
                                 }
-                                if remove_stream {
-                                    st.streams.remove(&stream_id);
+                                if !st.readable_streams.contains(&stream_id) {
+                                    st.readable_streams.push_back(stream_id);
                                 }
                             }
                         }
                         EndpointEvent::StreamReset {
                             conn, stream_id, ..
                         } => {
-                            if let Some(st) = conns.get_mut(&conn)
-                                && let Some(tx) = st.streams.remove(&stream_id)
-                            {
-                                let _ = tx.send(RecvChunk::Reset);
+                            if let Some(st) = conns.get_mut(&conn) {
+                                st.readable_streams.retain(|&id| id != stream_id);
+                                if let Some(entry) = st.streams.remove(&stream_id) {
+                                    let _ = entry.tx.try_send(RecvChunk::Reset);
+                                }
                             }
                         }
                         EndpointEvent::DatagramReceived { conn, data } => {
                             if let Some(st) = conns.get(&conn) {
-                                let _ = st.dgram_tx.send(data);
+                                // RFC 9221 datagrams are unreliable; drop if bounded receiver queue is full.
+                                let _ = st.dgram_tx.try_send(data);
                             }
                         }
                         EndpointEvent::Closed { conn, .. } => {
@@ -427,6 +439,103 @@ pub(crate) fn spawn_endpoint_thread(
                             }
                         }
                         _ => {}
+                    }
+                }
+
+                // 5. Flush parked accepts and readable streams only when bounded channel slots exist.
+                while let Some(qc) = pending_accepts.pop_front() {
+                    match accept_tx.try_send(qc) {
+                        Ok(()) => did_work = true,
+                        Err(mpsc::error::TrySendError::Full(qc)) => {
+                            pending_accepts.push_front(qc);
+                            break;
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                    }
+                }
+                let mut scratch = [0u8; 16_384];
+                for (&handle, st) in &mut conns {
+                    while let Some(pair) = st.pending_bi_accept.pop_front() {
+                        match st.bi_tx.try_send(pair) {
+                            Ok(()) => did_work = true,
+                            Err(mpsc::error::TrySendError::Full(p)) => {
+                                st.pending_bi_accept.push_front(p);
+                                break;
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => break,
+                        }
+                    }
+                    while let Some(r) = st.pending_uni_accept.pop_front() {
+                        match st.uni_tx.try_send(r) {
+                            Ok(()) => did_work = true,
+                            Err(mpsc::error::TrySendError::Full(r)) => {
+                                st.pending_uni_accept.push_front(r);
+                                break;
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => break,
+                        }
+                    }
+                    let mut parked = std::mem::take(&mut st.readable_streams);
+                    while let Some(stream_id) = parked.pop_front() {
+                        let Some((tx, mut pending_fin)) = st
+                            .streams
+                            .get(&stream_id)
+                            .map(|e| (e.tx.clone(), e.pending_fin))
+                        else {
+                            continue;
+                        };
+                        loop {
+                            match tx.try_reserve() {
+                                Ok(permit) => {
+                                    if pending_fin {
+                                        permit.send(RecvChunk::Fin);
+                                        st.streams.remove(&stream_id);
+                                        did_work = true;
+                                        break;
+                                    }
+                                    match endpoint.read_stream(handle, stream_id, &mut scratch) {
+                                        Ok((n, fin)) => {
+                                            if n > 0 {
+                                                permit.send(RecvChunk::Data(scratch[..n].to_vec()));
+                                                did_work = true;
+                                                if fin {
+                                                    pending_fin = true;
+                                                    if let Some(entry) =
+                                                        st.streams.get_mut(&stream_id)
+                                                    {
+                                                        entry.pending_fin = true;
+                                                    }
+                                                }
+                                            } else if fin {
+                                                permit.send(RecvChunk::Fin);
+                                                st.streams.remove(&stream_id);
+                                                did_work = true;
+                                                break;
+                                            } else {
+                                                drop(permit);
+                                                break;
+                                            }
+                                        }
+                                        Err(_) => {
+                                            drop(permit);
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(mpsc::error::TrySendError::Full(())) => {
+                                    // Halts `read_stream` so QUIC receive window enforces flow-control backpressure.
+                                    if !st.readable_streams.contains(&stream_id) {
+                                        st.readable_streams.push_back(stream_id);
+                                    }
+                                    break;
+                                }
+                                Err(mpsc::error::TrySendError::Closed(())) => {
+                                    st.streams.remove(&stream_id);
+                                    let _ = endpoint.stop_sending(handle, stream_id, VarInt::ZERO);
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -451,9 +560,9 @@ fn make_conn_channels(
     remote: SocketAddr,
     cmd_tx: CmdTx,
 ) -> (QuicConnection, ConnState) {
-    let (bi_tx, bi_rx) = mpsc::unbounded_channel();
-    let (uni_tx, uni_rx) = mpsc::unbounded_channel();
-    let (dgram_tx, dgram_rx) = mpsc::unbounded_channel();
+    let (bi_tx, bi_rx) = mpsc::channel(STREAM_ACCEPT_CAP);
+    let (uni_tx, uni_rx) = mpsc::channel(STREAM_ACCEPT_CAP);
+    let (dgram_tx, dgram_rx) = mpsc::channel(DGRAM_CHAN_CAP);
     let channels = Arc::new(ConnChannels {
         bi_rx: Mutex::new(bi_rx),
         uni_rx: Mutex::new(uni_rx),
@@ -465,6 +574,9 @@ fn make_conn_channels(
         uni_tx,
         dgram_tx,
         streams: HashMap::new(),
+        readable_streams: VecDeque::new(),
+        pending_bi_accept: VecDeque::new(),
+        pending_uni_accept: VecDeque::new(),
         pending_writes: Vec::new(),
     };
     (qconn, state)

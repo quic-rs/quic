@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use quic_core::StreamId;
-use quic_uring::ConnHandle;
+use quic_uring::{ConnHandle, IoWaker};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, oneshot};
 
@@ -20,14 +20,27 @@ pub(crate) enum RecvChunk {
     Reset,
 }
 
+type PendingCmdFuture =
+    Pin<Box<dyn Future<Output = Result<(), mpsc::error::SendError<Command>>> + Send>>;
+
 /// Async outbound QUIC stream implementing [`tokio::io::AsyncWrite`].
-#[derive(Debug)]
 pub struct SendStream {
     conn: ConnHandle,
     stream_id: StreamId,
     cmd_tx: CmdTx,
+    pending_cmd: Option<PendingCmdFuture>,
     in_flight_write: Option<oneshot::Receiver<Result<usize, TokioQuicError>>>,
     finished: bool,
+}
+
+impl std::fmt::Debug for SendStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SendStream")
+            .field("conn", &self.conn)
+            .field("stream_id", &self.stream_id)
+            .field("finished", &self.finished)
+            .finish()
+    }
 }
 
 impl SendStream {
@@ -36,9 +49,52 @@ impl SendStream {
             conn,
             stream_id,
             cmd_tx,
+            pending_cmd: None,
             in_flight_write: None,
             finished: false,
         }
+    }
+
+    fn dispatch_cmd(
+        &mut self,
+        cmd: Command,
+        reply_rx: oneshot::Receiver<Result<usize, TokioQuicError>>,
+    ) -> io::Result<()> {
+        match self.cmd_tx.try_send(cmd) {
+            Ok(()) => {
+                self.in_flight_write = Some(reply_rx);
+                Ok(())
+            }
+            Err(mpsc::error::TrySendError::Full(cmd)) => {
+                let cmd_tx = self.cmd_tx.clone();
+                self.pending_cmd = Some(Box::pin(async move { cmd_tx.send(cmd).await }));
+                self.in_flight_write = Some(reply_rx);
+                Ok(())
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "endpoint closed"))
+            }
+        }
+    }
+
+    fn poll_pending_cmd(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(fut) = self.pending_cmd.as_mut() {
+            match fut.as_mut().poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(())) => {
+                    self.pending_cmd = None;
+                }
+                Poll::Ready(Err(_)) => {
+                    self.pending_cmd = None;
+                    self.in_flight_write = None;
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "endpoint closed",
+                    )));
+                }
+            }
+        }
+        Poll::Ready(Ok(()))
     }
 
     /// Returns the QUIC [`StreamId`] of this stream.
@@ -65,6 +121,7 @@ impl SendStream {
                 fin: false,
                 reply: reply_tx,
             })
+            .await
             .map_err(|_| TokioQuicError::EndpointClosed)?;
         let _ = reply_rx
             .await
@@ -91,6 +148,7 @@ impl SendStream {
                 fin: true,
                 reply: reply_tx,
             })
+            .await
             .map_err(|_| TokioQuicError::EndpointClosed)?;
         let _ = reply_rx
             .await
@@ -111,28 +169,26 @@ impl AsyncWrite for SendStream {
                 "stream finished",
             )));
         }
-        if buf.is_empty() && self.in_flight_write.is_none() {
+        if buf.is_empty() && self.in_flight_write.is_none() && self.pending_cmd.is_none() {
             return Poll::Ready(Ok(0));
         }
-        if self.in_flight_write.is_none() {
+        if self.in_flight_write.is_none() && self.pending_cmd.is_none() {
             let (reply_tx, reply_rx) = oneshot::channel();
-            if self
-                .cmd_tx
-                .send(Command::WriteStream {
-                    conn: self.conn,
-                    stream_id: self.stream_id,
-                    data: buf.to_vec(),
-                    fin: false,
-                    reply: reply_tx,
-                })
-                .is_err()
-            {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "endpoint closed",
-                )));
+            let cmd = Command::WriteStream {
+                conn: self.conn,
+                stream_id: self.stream_id,
+                data: buf.to_vec(),
+                fin: false,
+                reply: reply_tx,
+            };
+            if let Err(e) = self.dispatch_cmd(cmd, reply_rx) {
+                return Poll::Ready(Err(e));
             }
-            self.in_flight_write = Some(reply_rx);
+        }
+        match self.poll_pending_cmd(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
         }
 
         if let Some(rx) = self.in_flight_write.as_mut() {
@@ -160,26 +216,24 @@ impl AsyncWrite for SendStream {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if !self.finished && self.in_flight_write.is_none() {
+        if !self.finished && self.in_flight_write.is_none() && self.pending_cmd.is_none() {
             self.finished = true;
             let (reply_tx, reply_rx) = oneshot::channel();
-            if self
-                .cmd_tx
-                .send(Command::WriteStream {
-                    conn: self.conn,
-                    stream_id: self.stream_id,
-                    data: Vec::new(),
-                    fin: true,
-                    reply: reply_tx,
-                })
-                .is_err()
-            {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "endpoint closed",
-                )));
+            let cmd = Command::WriteStream {
+                conn: self.conn,
+                stream_id: self.stream_id,
+                data: Vec::new(),
+                fin: true,
+                reply: reply_tx,
+            };
+            if let Err(e) = self.dispatch_cmd(cmd, reply_rx) {
+                return Poll::Ready(Err(e));
             }
-            self.in_flight_write = Some(reply_rx);
+        }
+        match self.poll_pending_cmd(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
         }
         if let Some(rx) = self.in_flight_write.as_mut() {
             match Pin::new(rx).poll(cx) {
@@ -206,20 +260,33 @@ impl AsyncWrite for SendStream {
 #[derive(Debug)]
 pub struct RecvStream {
     stream_id: StreamId,
-    rx: mpsc::UnboundedReceiver<RecvChunk>,
+    rx: mpsc::Receiver<RecvChunk>,
+    waker: Option<IoWaker>,
     buf: VecDeque<u8>,
     eof: bool,
     reset: bool,
 }
 
 impl RecvStream {
-    pub(crate) fn new(stream_id: StreamId, rx: mpsc::UnboundedReceiver<RecvChunk>) -> Self {
+    pub(crate) fn new(
+        stream_id: StreamId,
+        rx: mpsc::Receiver<RecvChunk>,
+        waker: Option<IoWaker>,
+    ) -> Self {
         Self {
             stream_id,
             rx,
+            waker,
             buf: VecDeque::new(),
             eof: false,
             reset: false,
+        }
+    }
+
+    #[inline]
+    fn wake_driver(&self) {
+        if let Some(ref w) = self.waker {
+            w.wake();
         }
     }
 
@@ -251,6 +318,7 @@ impl RecvStream {
             return Err(TokioQuicError::ConnectionClosed);
         }
         while let Some(chunk) = self.rx.recv().await {
+            self.wake_driver();
             match chunk {
                 RecvChunk::Data(bytes) => {
                     if out.len().saturating_add(bytes.len()) > max_bytes {
@@ -305,11 +373,17 @@ impl AsyncRead for RecvStream {
         }
         match self.rx.poll_recv(cx) {
             Poll::Pending => Poll::Pending,
-            Poll::Ready(None) | Poll::Ready(Some(RecvChunk::Fin)) => {
+            Poll::Ready(None) => {
+                self.eof = true;
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Some(RecvChunk::Fin)) => {
+                self.wake_driver();
                 self.eof = true;
                 Poll::Ready(Ok(()))
             }
             Poll::Ready(Some(RecvChunk::Reset)) => {
+                self.wake_driver();
                 self.reset = true;
                 Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::ConnectionReset,
@@ -317,6 +391,7 @@ impl AsyncRead for RecvStream {
                 )))
             }
             Poll::Ready(Some(RecvChunk::Data(bytes))) => {
+                self.wake_driver();
                 let take = bytes.len().min(buf.remaining());
                 buf.put_slice(&bytes[..take]);
                 if take < bytes.len() {
