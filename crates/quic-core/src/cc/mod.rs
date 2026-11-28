@@ -1,16 +1,23 @@
 //! Pluggable congestion control and explicit BBRv3 state machine with `SO_TXTIME` pacing.
 
 mod bbr;
+mod cubic;
 
 use quic_buf::{DurationNs, InstantNs, PacingTime};
 
 pub use bbr::BbrV3;
+pub use cubic::Cubic;
 
 /// Default QUIC maximum datagram size (RFC 9000 §14.1: 1200 bytes).
 pub const DEFAULT_MSS: u64 = 1200;
 
 /// Pluggable congestion control interface feeding both window limits and EDT pacing.
 pub trait CongestionController {
+    /// Constructs a new congestion controller instance for a QUIC path with `mss` and start time `now`.
+    fn new_path(mss: u64, now: InstantNs) -> Self
+    where
+        Self: Sized;
+
     /// Invoked whenever a congestion-controlled packet of `bytes` is sent at `now`.
     fn on_packet_sent(&mut self, now: InstantNs, bytes: u64);
 
@@ -36,6 +43,16 @@ pub trait CongestionController {
 
     /// Returns the current target pacing rate in bytes per second.
     fn pacing_rate_bps(&self) -> u64;
+
+    /// Returns the cumulative delivered bytes tracked for delivery-rate sampling (zero if unused).
+    fn delivered_bytes(&self) -> u64 {
+        0
+    }
+
+    /// Returns the timestamp of the most recent delivery update (`InstantNs::ZERO` if unused).
+    fn delivered_time(&self) -> InstantNs {
+        InstantNs::ZERO
+    }
 
     /// Computes and reserves the Earliest Departure Time (`SO_TXTIME`) for an outgoing packet
     /// of `packet_bytes` transmitted at or after `now`.

@@ -37,7 +37,7 @@ pub mod stream;
 pub mod transport_params;
 pub mod varint;
 
-pub use cc::{BbrPhase, BbrV3, CongestionController, ProbeBwCycle};
+pub use cc::{BbrPhase, BbrV3, CongestionController, Cubic, ProbeBwCycle};
 pub use cid::ConnectionId;
 pub use connection::{
     Connection, ConnectionConfig, ConnectionEvent, CryptoLevel, MAX_DATAGRAM_PAYLOAD,

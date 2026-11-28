@@ -1,7 +1,7 @@
 //! Adversarial, boundary, and negative tests for `quic-core` wire codecs and connection safety.
 
 use quic_buf::{DurationNs, EcnCodepoint, InstantNs, RxDatagram, SlabPool};
-use quic_core::cc::{BbrV3, CongestionController};
+use quic_core::cc::{BbrV3, CongestionController, Cubic};
 use quic_core::frame::Frame;
 use quic_core::packet::{
     LongPacketType, open_packet_in_place, parse_header_prefix, seal_long_packet, seal_short_packet,
@@ -230,6 +230,112 @@ fn embedded_connection_footprint_is_bounded() {
         size < 32 * 1024,
         "Connection<2, 32> size ({size} bytes) exceeded 32 KiB embedded budget"
     );
+}
+
+#[test]
+fn cubic_connection_footprint_and_no_std_transfer() {
+    let size = size_of::<Connection<2, 32, Cubic>>();
+    assert!(
+        size < 32 * 1024,
+        "Connection<2, 32, Cubic> size ({size} bytes) exceeded 32 KiB embedded budget"
+    );
+
+    let pool: SlabPool<32, 2048> = SlabPool::new();
+    let dcid = ConnectionId::try_from_slice(&[10, 20, 30, 40, 50, 60, 70, 80]).expect("dcid");
+    let scid = ConnectionId::try_from_slice(&[8, 7, 6, 5]).expect("scid");
+    let now0 = InstantNs::from_millis(1);
+
+    let mut c_cfg = ConnectionConfig::new(Role::Client, QuicVersion::V1, scid, dcid);
+    c_cfg.stream_delivery = StreamDelivery::PullBuffer;
+    let mut s_cfg = ConnectionConfig::new(Role::Server, QuicVersion::V1, dcid, scid);
+    s_cfg.stream_delivery = StreamDelivery::PullBuffer;
+
+    let mut client: Connection<2, 32, Cubic> = Connection::new(c_cfg, dcid, now0).expect("client");
+    let mut server: Connection<2, 32, Cubic> = Connection::new(s_cfg, dcid, now0).expect("server");
+
+    let hs_c = TrafficSecret::new([0x11; 32]);
+    let hs_s = TrafficSecret::new([0x22; 32]);
+    client
+        .install_handshake_keys(
+            hs_c.derive_key_set(QuicVersion::V1, CipherSuite::Aes128GcmSha256)
+                .expect("k"),
+            hs_s.derive_key_set(QuicVersion::V1, CipherSuite::Aes128GcmSha256)
+                .expect("k"),
+        )
+        .expect("c hs");
+    server
+        .install_handshake_keys(
+            hs_s.derive_key_set(QuicVersion::V1, CipherSuite::Aes128GcmSha256)
+                .expect("k"),
+            hs_c.derive_key_set(QuicVersion::V1, CipherSuite::Aes128GcmSha256)
+                .expect("k"),
+        )
+        .expect("s hs");
+    client
+        .install_application_secrets(
+            CipherSuite::Aes128GcmSha256,
+            TrafficSecret::new([0x33; 32]),
+            TrafficSecret::new([0x44; 32]),
+        )
+        .expect("c app");
+    server
+        .install_application_secrets(
+            CipherSuite::Aes128GcmSha256,
+            TrafficSecret::new([0x44; 32]),
+            TrafficSecret::new([0x33; 32]),
+        )
+        .expect("s app");
+
+    let mut stream_id: Option<StreamId> = None;
+    let payload = b"cubic-no-std-reliable-stream-payload-0123456789";
+    let mut sent = false;
+    let mut received = [0u8; 64];
+    let mut received_len = 0usize;
+
+    for step in 0..80u64 {
+        let now = InstantNs::from_millis(1 + step * 5);
+        while let Ok(Some(tx)) = client.poll_transmit(&pool, now) {
+            let rx = RxDatagram {
+                buf: tx.buf,
+                len: tx.len,
+                path_id: 0,
+                rx_time: now,
+                ecn: EcnCodepoint::NotEct,
+            };
+            let _ = server.on_rx_datagram(&pool, rx);
+        }
+        while let Ok(Some(tx)) = server.poll_transmit(&pool, now) {
+            let rx = RxDatagram {
+                buf: tx.buf,
+                len: tx.len,
+                path_id: 0,
+                rx_time: now,
+                ecn: EcnCodepoint::NotEct,
+            };
+            let _ = client.on_rx_datagram(&pool, rx);
+        }
+        if client.state() == ConnectionState::Established && stream_id.is_none() {
+            stream_id = Some(
+                client
+                    .open_stream(StreamDirection::Bidirectional)
+                    .expect("open"),
+            );
+        }
+        if let Some(sid) = stream_id {
+            if !sent {
+                let n = client.stream_write(sid, payload, true).expect("write");
+                assert_eq!(n, payload.len());
+                sent = true;
+            }
+            if let Ok((n, _)) = server.read_stream(sid, &mut received[received_len..]) {
+                received_len += n;
+            }
+        }
+        if received_len == payload.len() {
+            break;
+        }
+    }
+    assert_eq!(&received[..received_len], payload);
 }
 
 #[test]

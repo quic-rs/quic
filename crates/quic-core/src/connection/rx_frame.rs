@@ -3,6 +3,7 @@
 
 use quic_buf::{DurationNs, InstantNs};
 
+use crate::cc::CongestionController;
 use crate::connection::config::ReceivedDatagram;
 use crate::connection::{
     Connection, ConnectionEvent, CryptoLevel, MAX_INLINE_PAYLOAD, StreamDelivery, TlsMode,
@@ -13,7 +14,9 @@ use crate::multipath::PathId;
 use crate::recovery::PacketNumberSpace;
 use crate::state::{ConnectionState, RecvStreamState, Role, StreamDirection};
 
-impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MAX_INFLIGHT> {
+impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize, C: CongestionController>
+    Connection<MAX_PATHS, MAX_INFLIGHT, C>
+{
     pub(super) fn handle_frame(
         &mut self,
         space: PacketNumberSpace,
@@ -143,7 +146,7 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                 let next = max.into_inner();
                 if next > self.peer_max_data {
                     self.peer_max_data = next;
-                    self.data_blocked_sent = false;
+                    self.flow_signals.data_blocked.reset_idle();
                 }
             }
             Frame::MaxStreamData {
@@ -180,17 +183,17 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                 if bidirectional {
                     if next > self.peer_max_streams_bidi {
                         self.peer_max_streams_bidi = next;
-                        self.streams_blocked_bidi_sent = false;
+                        self.flow_signals.streams_blocked_bidi.reset_idle();
                     }
                 } else if next > self.peer_max_streams_uni {
                     self.peer_max_streams_uni = next;
-                    self.streams_blocked_uni_sent = false;
+                    self.flow_signals.streams_blocked_uni.reset_idle();
                 }
             }
             Frame::DataBlocked(limit) => {
                 // RFC 9000 §19.12: re-advertise MAX_DATA if our local window is already higher.
                 if self.local_max_data > limit.into_inner() {
-                    self.max_data_pending = true;
+                    self.flow_signals.max_data.mark_pending();
                 }
             }
             Frame::StreamDataBlocked {
@@ -225,10 +228,10 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                 let reported = max_streams.into_inner();
                 if bidirectional {
                     if self.local_max_streams_bidi > reported {
-                        self.max_streams_bidi_pending = true;
+                        self.flow_signals.max_streams_bidi.mark_pending();
                     }
                 } else if self.local_max_streams_uni > reported {
-                    self.max_streams_uni_pending = true;
+                    self.flow_signals.max_streams_uni.mark_pending();
                 }
             }
             Frame::ResetStream {

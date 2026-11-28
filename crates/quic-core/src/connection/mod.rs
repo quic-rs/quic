@@ -9,6 +9,7 @@ mod ack;
 mod cid_mgr;
 mod config;
 mod ext;
+mod keys;
 mod lifecycle;
 mod queue;
 mod rx;
@@ -27,10 +28,11 @@ pub use config::{
 };
 
 use config::{QueuedDatagram, ReceivedDatagram};
+use keys::{CryptoKeyRing, FlowControlSignals};
 use quic_buf::{BufId, DurationNs, InstantNs};
-use quic_crypto::{CipherSuite, KeySet, PacketKey, TrafficSecret, derive_initial_keys};
+use quic_crypto::derive_initial_keys;
 
-use crate::cc::BbrV3;
+use crate::cc::{BbrV3, CongestionController};
 use crate::cid::ConnectionId;
 use crate::connection::cid_mgr::CidManager;
 use crate::connection::ext::{AckFrequencyState, InlineTokenBuf};
@@ -48,7 +50,10 @@ use crate::transport_params::TransportParameters;
 use crate::varint::VarInt;
 
 /// Maximum queued outbound datagrams in zero-`alloc` `#![no_std]` mode.
+#[cfg(feature = "alloc")]
 const MAX_QUEUED_TX_DGRAMS: usize = 4;
+#[cfg(not(feature = "alloc"))]
+const MAX_QUEUED_TX_DGRAMS: usize = 2;
 
 /// Maximum queued inbound datagrams in pull-buffer mode.
 const MAX_QUEUED_RX_DGRAMS: usize = 2;
@@ -63,7 +68,10 @@ const MAX_INIT_HS_INFLIGHT: usize = 8;
 const MAX_PATH_CTRL: usize = 4;
 
 /// Fixed `#![no_std]` queue depth for zero-copy [`SlabPool`](quic_buf::SlabPool) datagram handles.
+#[cfg(feature = "alloc")]
 const MAX_POOLED_DGRAMS: usize = 32;
+#[cfg(not(feature = "alloc"))]
+const MAX_POOLED_DGRAMS: usize = 2;
 
 /// Zero-copy RFC 9221 `DATAGRAM` payload descriptor referencing an owned [`SlabPool`](quic_buf::SlabPool) slot.
 ///
@@ -82,27 +90,17 @@ pub struct PooledDatagram {
 
 /// Strict `#![no_std]` completion-first Sans-I/O QUIC Connection.
 #[derive(Debug)]
-pub struct Connection<const MAX_PATHS: usize = 4, const MAX_INFLIGHT: usize = 64> {
+pub struct Connection<
+    const MAX_PATHS: usize = 4,
+    const MAX_INFLIGHT: usize = 64,
+    C: CongestionController = BbrV3,
+> {
     config: ConnectionConfig,
     state: ConnectionState,
-    paths: PathTable<BbrV3, MAX_PATHS>,
+    paths: PathTable<C, MAX_PATHS>,
 
-    // Per-encryption-level keys.
-    initial_tx: KeySet,
-    initial_rx: KeySet,
-    zero_rtt_keys: Option<KeySet>,
-    zero_rtt_max_pn: Option<u64>,
-    handshake_tx: Option<KeySet>,
-    handshake_rx: Option<KeySet>,
-    app_suite: CipherSuite,
-    app_tx_secret: Option<TrafficSecret>,
-    app_rx_secret: Option<TrafficSecret>,
-    app_tx: Option<KeySet>,
-    app_rx: Option<KeySet>,
-    app_rx_prev: Option<PacketKey>,
-    app_rx_phase_first_pn: Option<u64>,
-    tx_key_phase: bool,
-    rx_key_phase: bool,
+    // Explicit encryption-level key lifecycle & RFC 9001 §6 key phase state machine.
+    keys: CryptoKeyRing,
 
     // Initial (0) and Handshake (1) packet number, recovery, sent-frame, and ACK state.
     next_pn_init_hs: [u64; 2],
@@ -129,7 +127,6 @@ pub struct Connection<const MAX_PATHS: usize = 4, const MAX_INFLIGHT: usize = 64
     local_max_data: u64,
     rx_data_highest: u64,
     rx_data_consumed: u64,
-    max_data_pending: bool,
     peer_max_stream_data_bidi_local: u64,
     peer_max_stream_data_bidi_remote: u64,
     peer_max_stream_data_uni: u64,
@@ -137,13 +134,7 @@ pub struct Connection<const MAX_PATHS: usize = 4, const MAX_INFLIGHT: usize = 64
     peer_max_streams_uni: u64,
     local_max_streams_bidi: u64,
     local_max_streams_uni: u64,
-    max_streams_bidi_pending: bool,
-    max_streams_uni_pending: bool,
-    data_blocked_sent: bool,
-    streams_blocked_bidi_pending: bool,
-    streams_blocked_bidi_sent: bool,
-    streams_blocked_uni_pending: bool,
-    streams_blocked_uni_sent: bool,
+    flow_signals: FlowControlSignals,
     peer_transport_params: Option<TransportParameters>,
 
     // Handshake & control signals.
@@ -184,7 +175,9 @@ pub struct Connection<const MAX_PATHS: usize = 4, const MAX_INFLIGHT: usize = 64
     qlog_events: BoundedQueue<QlogEvent, 4>,
 }
 
-impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MAX_INFLIGHT> {
+impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize, C: CongestionController>
+    Connection<MAX_PATHS, MAX_INFLIGHT, C>
+{
     /// Creates a new [`Connection`] and derives RFC 9001 / RFC 9369 Initial keys.
     ///
     /// `initial_dcid` is the Client's initial Destination Connection ID (used by both client
@@ -208,14 +201,18 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
         let primary_validated = matches!(config.role, Role::Client);
         let primary = PathContext::new_active(
             PathId::PRIMARY,
-            BbrV3::new(config.max_datagram_size as u64, now),
+            C::new_path(config.max_datagram_size as u64, now),
             primary_validated,
         );
         paths.insert(primary)?;
 
+        let eff_inflight = config.effective_max_inflight::<MAX_INFLIGHT>();
         let mut app_spaces = [const { None }; MAX_PATHS];
         if MAX_PATHS > 0 {
-            app_spaces[0] = Some(AppPathSpace::new(PathId::PRIMARY));
+            app_spaces[0] = Some(AppPathSpace::new_with_capacity(
+                PathId::PRIMARY,
+                eff_inflight,
+            ));
         }
 
         let mut crypto_streams = CryptoStreams::new();
@@ -261,21 +258,7 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
             config,
             state: ConnectionState::Initial,
             paths,
-            initial_tx,
-            initial_rx,
-            zero_rtt_keys: None,
-            zero_rtt_max_pn: None,
-            handshake_tx: None,
-            handshake_rx: None,
-            app_suite: CipherSuite::Aes128GcmSha256,
-            app_tx_secret: None,
-            app_rx_secret: None,
-            app_tx: None,
-            app_rx: None,
-            app_rx_prev: None,
-            app_rx_phase_first_pn: None,
-            tx_key_phase: false,
-            rx_key_phase: false,
+            keys: CryptoKeyRing::new(initial_tx, initial_rx),
             next_pn_init_hs: [0; 2],
             sent_init_hs: [SentPacketTracker::new(), SentPacketTracker::new()],
             sent_frames_init_hs: [SentFrameLog::new(), SentFrameLog::new()],
@@ -294,7 +277,6 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
             local_max_data: local_tp.initial_max_data,
             rx_data_highest: 0,
             rx_data_consumed: 0,
-            max_data_pending: false,
             peer_max_stream_data_bidi_local: default_peer_stream_data,
             peer_max_stream_data_bidi_remote: default_peer_stream_data,
             peer_max_stream_data_uni: default_peer_stream_data,
@@ -302,13 +284,7 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
             peer_max_streams_uni: default_peer_streams,
             local_max_streams_bidi: local_tp.initial_max_streams_bidi,
             local_max_streams_uni: local_tp.initial_max_streams_uni,
-            max_streams_bidi_pending: false,
-            max_streams_uni_pending: false,
-            data_blocked_sent: false,
-            streams_blocked_bidi_pending: false,
-            streams_blocked_bidi_sent: false,
-            streams_blocked_uni_pending: false,
-            streams_blocked_uni_sent: false,
+            flow_signals: FlowControlSignals::default(),
             peer_transport_params: None,
             server_synthetic_initial_sent: false,
             handshake_done_pending: false,
@@ -374,14 +350,14 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
 
     /// Returns an immutable reference to the multipath [`PathTable`].
     #[must_use]
-    pub const fn paths(&self) -> &PathTable<BbrV3, MAX_PATHS> {
+    pub const fn paths(&self) -> &PathTable<C, MAX_PATHS> {
         &self.paths
     }
 
     /// Returns the active 1-RTT transmit key phase bit.
     #[must_use]
     pub const fn key_phase(&self) -> bool {
-        self.tx_key_phase
+        self.keys.tx_key_phase()
     }
 
     /// Returns the negotiated peer [`TransportParameters`], if installed by the TLS layer.
@@ -556,7 +532,8 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
             .iter()
             .position(Option::is_none)
             .ok_or(CoreError::CapacityExceeded)?;
-        self.app_spaces[free_idx] = Some(AppPathSpace::new(path_id));
+        let eff_inflight = self.config.effective_max_inflight::<MAX_INFLIGHT>();
+        self.app_spaces[free_idx] = Some(AppPathSpace::new_with_capacity(path_id, eff_inflight));
         self.app_spaces[free_idx]
             .as_mut()
             .ok_or(CoreError::CapacityExceeded)

@@ -23,6 +23,11 @@ const PROBE_RTT_INTERVAL: DurationNs = DurationNs::from_secs(5);
 const PROBE_RTT_DURATION: DurationNs = DurationNs::from_millis(200);
 const FULL_BW_ROUNDS_THRESHOLD: u32 = 3;
 
+#[cfg(feature = "alloc")]
+const BBR_FILTER_SLOTS: usize = 10;
+#[cfg(not(feature = "alloc"))]
+const BBR_FILTER_SLOTS: usize = 3;
+
 /// Pure-Rust `#![no_std]` BBRv3 congestion controller with built-in EDT (`SO_TXTIME`) pacer.
 #[derive(Debug, Clone)]
 pub struct BbrV3 {
@@ -39,11 +44,11 @@ pub struct BbrV3 {
     next_round_delivered: u64,
 
     // Bandwidth & RTT model.
-    max_bw_filter: WindowedMax<10>,
+    max_bw_filter: WindowedMax<BBR_FILTER_SLOTS>,
     bw_lo: u64,
     min_rtt: DurationNs,
     min_rtt_stamp: InstantNs,
-    extra_acked_filter: WindowedMax<10>,
+    extra_acked_filter: WindowedMax<BBR_FILTER_SLOTS>,
     ack_epoch_time: InstantNs,
     ack_epoch_acked: u64,
 
@@ -446,6 +451,10 @@ impl BbrV3 {
 }
 
 impl CongestionController for BbrV3 {
+    fn new_path(mss: u64, now: InstantNs) -> Self {
+        Self::new(mss, now)
+    }
+
     fn on_packet_sent(&mut self, now: InstantNs, _bytes: u64) {
         if self.delivered_bytes == 0 {
             self.delivered_time = now;
@@ -574,6 +583,14 @@ impl CongestionController for BbrV3 {
 
     fn pacing_rate_bps(&self) -> u64 {
         self.pacing_rate_bps
+    }
+
+    fn delivered_bytes(&self) -> u64 {
+        self.delivered_bytes
+    }
+
+    fn delivered_time(&self) -> InstantNs {
+        self.delivered_time
     }
 
     fn schedule_tx_time(&mut self, now: InstantNs, packet_bytes: u64) -> PacingTime {

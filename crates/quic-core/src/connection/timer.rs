@@ -18,7 +18,9 @@ struct PathLossSummary {
     lost_bytes: u64,
 }
 
-impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MAX_INFLIGHT> {
+impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize, C: CongestionController>
+    Connection<MAX_PATHS, MAX_INFLIGHT, C>
+{
     fn init_hs_timer_rtt_and_path(
         &self,
         space: PacketNumberSpace,

@@ -20,7 +20,9 @@ struct PathAckSummary {
     delivered_time_at_send: InstantNs,
 }
 
-impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MAX_INFLIGHT> {
+impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize, C: CongestionController>
+    Connection<MAX_PATHS, MAX_INFLIGHT, C>
+{
     pub(super) fn on_ack_init_hs(
         &mut self,
         space: PacketNumberSpace,

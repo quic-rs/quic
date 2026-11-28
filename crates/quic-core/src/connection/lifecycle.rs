@@ -3,7 +3,8 @@
 use quic_buf::InstantNs;
 use quic_crypto::{CipherSuite, KeySet, TrafficSecret};
 
-use crate::cc::BbrV3;
+use crate::cc::CongestionController;
+use crate::connection::keys::SignalState;
 use crate::connection::space::SentFrameTag;
 use crate::connection::{Connection, CryptoLevel, TlsMode};
 use crate::error::CoreError;
@@ -12,7 +13,9 @@ use crate::recovery::PacketNumberSpace;
 use crate::state::{ConnectionState, Role};
 use crate::transport_params::TransportParameters;
 
-impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MAX_INFLIGHT> {
+impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize, C: CongestionController>
+    Connection<MAX_PATHS, MAX_INFLIGHT, C>
+{
     /// Applies decoded peer [`TransportParameters`] received during the TLS 1.3 handshake.
     ///
     /// # Errors
@@ -123,8 +126,7 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
         if self.state == ConnectionState::Initial {
             self.state.start_handshake()?;
         }
-        self.handshake_tx = Some(tx);
-        self.handshake_rx = Some(rx);
+        self.keys.install_handshake_keys(tx, rx);
         if matches!(self.config.tls_mode, TlsMode::BuiltInSynthetic) {
             let _ = self
                 .crypto_streams
@@ -150,17 +152,8 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
         tx_secret: TrafficSecret,
         rx_secret: TrafficSecret,
     ) -> Result<(), CoreError> {
-        let tx = tx_secret.derive_key_set(self.config.version, suite)?;
-        let rx = rx_secret.derive_key_set(self.config.version, suite)?;
-        self.app_suite = suite;
-        self.app_tx_secret = Some(tx_secret);
-        self.app_rx_secret = Some(rx_secret);
-        self.app_tx = Some(tx);
-        self.app_rx = Some(rx);
-        self.app_rx_prev = None;
-        self.app_rx_phase_first_pn = None;
-        self.tx_key_phase = false;
-        self.rx_key_phase = false;
+        self.keys
+            .install_app_secrets(self.config.version, suite, tx_secret, rx_secret)?;
 
         if matches!(self.config.tls_mode, TlsMode::BuiltInSynthetic)
             && matches!(self.config.role, Role::Server)
@@ -186,7 +179,7 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
         self.state.confirm_handshake()?;
         self.discard_packet_space(PacketNumberSpace::Initial);
         self.discard_packet_space(PacketNumberSpace::Handshake);
-        self.zero_rtt_keys = None;
+        self.keys.clear_zero_rtt();
         if matches!(self.config.role, Role::Server) {
             self.handshake_done_pending = true;
             self.handshake_done_acked = false;
@@ -221,28 +214,12 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
     /// [`CoreError::InvalidStateTransition`] if a previous key update has not yet been
     /// acknowledged by the peer.
     pub fn initiate_key_update(&mut self) -> Result<(), CoreError> {
-        if self.tx_key_phase != self.rx_key_phase {
-            return Err(CoreError::InvalidStateTransition);
-        }
-        let current_secret = self
-            .app_tx_secret
-            .as_ref()
-            .ok_or(CoreError::KeysUnavailable)?;
-        let next_secret = current_secret.next_secret(self.config.version)?;
-        let next_packet = next_secret.derive_packet_key(self.config.version, self.app_suite)?;
-
-        if let Some(app_tx) = &mut self.app_tx {
-            app_tx.packet = next_packet;
-        } else {
-            return Err(CoreError::KeysUnavailable);
-        }
-        self.app_tx_secret = Some(next_secret);
-        self.tx_key_phase = !self.tx_key_phase;
+        let next_phase = self.keys.initiate_key_update(self.config.version)?;
         self.metrics.key_updates = self.metrics.key_updates.saturating_add(1);
         self.record_qlog(crate::qlog::QlogEvent::KeyUpdated {
-            key_phase: self.tx_key_phase,
+            key_phase: next_phase,
         });
-        self.pending_key_phase = Some(self.tx_key_phase);
+        self.pending_key_phase = Some(next_phase);
         Ok(())
     }
 
@@ -260,7 +237,7 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
     ) -> Result<(), CoreError> {
         let ctx = PathContext::new_validating(
             path_id,
-            BbrV3::new(self.config.max_datagram_size as u64, now),
+            C::new_path(self.config.max_datagram_size as u64, now),
             challenge,
             now,
         );
@@ -314,8 +291,12 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                 }
             }
             SentFrameTag::MaxData => {
-                if !acked {
-                    self.max_data_pending = true;
+                if acked {
+                    if matches!(self.flow_signals.max_data, SignalState::InFlight) {
+                        self.flow_signals.max_data.reset_idle();
+                    }
+                } else {
+                    self.flow_signals.max_data.on_credit_loss();
                 }
             }
             SentFrameTag::MaxStreamData(stream_id) => {
@@ -327,17 +308,22 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                 }
             }
             SentFrameTag::MaxStreams { bidirectional } => {
-                if !acked {
-                    if bidirectional {
-                        self.max_streams_bidi_pending = true;
-                    } else {
-                        self.max_streams_uni_pending = true;
+                let sig = if bidirectional {
+                    &mut self.flow_signals.max_streams_bidi
+                } else {
+                    &mut self.flow_signals.max_streams_uni
+                };
+                if acked {
+                    if matches!(*sig, SignalState::InFlight) {
+                        sig.reset_idle();
                     }
+                } else {
+                    sig.on_credit_loss();
                 }
             }
             SentFrameTag::DataBlocked => {
                 if !acked {
-                    self.data_blocked_sent = false;
+                    self.flow_signals.data_blocked.reset_idle();
                 }
             }
             SentFrameTag::StreamDataBlocked => {
@@ -351,14 +337,14 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                 if !acked {
                     if bidirectional {
                         if self.next_local_bidi_seq >= self.peer_max_streams_bidi {
-                            self.streams_blocked_bidi_pending = true;
+                            self.flow_signals.streams_blocked_bidi.mark_pending();
                         } else {
-                            self.streams_blocked_bidi_sent = false;
+                            self.flow_signals.streams_blocked_bidi.reset_idle();
                         }
                     } else if self.next_local_uni_seq >= self.peer_max_streams_uni {
-                        self.streams_blocked_uni_pending = true;
+                        self.flow_signals.streams_blocked_uni.mark_pending();
                     } else {
-                        self.streams_blocked_uni_sent = false;
+                        self.flow_signals.streams_blocked_uni.reset_idle();
                     }
                 }
             }

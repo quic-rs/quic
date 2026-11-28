@@ -3,6 +3,7 @@
 
 use quic_buf::{InstantNs, SlabPool, TxDatagram};
 
+use crate::cc::CongestionController;
 use crate::connection::space::{SentFrameTag, SentPacketFrames};
 use crate::connection::tx::MAX_PACKET_PLAINTEXT;
 use crate::connection::{Connection, CryptoLevel};
@@ -11,7 +12,9 @@ use crate::frame::Frame;
 use crate::recovery::PacketNumberSpace;
 use crate::varint::{BufWriter, VarInt};
 
-impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MAX_INFLIGHT> {
+impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize, C: CongestionController>
+    Connection<MAX_PATHS, MAX_INFLIGHT, C>
+{
     pub(super) fn poll_app_tx<const SLOTS: usize, const SLOT_SIZE: usize>(
         &mut self,
         pool: &SlabPool<SLOTS, SLOT_SIZE>,
@@ -121,58 +124,64 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
             ack_eliciting = true;
         }
 
-        if !tracker_full && self.max_data_pending && w.remaining() >= 16 {
+        if !tracker_full && self.flow_signals.max_data.is_pending() && w.remaining() >= 16 {
             Frame::MaxData(VarInt::try_from_u64(self.local_max_data)?).encode(&mut w)?;
-            self.max_data_pending = false;
+            self.flow_signals.max_data.on_tx();
             tags.push(SentFrameTag::MaxData);
             ack_eliciting = true;
         }
 
-        if !tracker_full && self.max_streams_bidi_pending && w.remaining() >= 16 {
+        if !tracker_full && self.flow_signals.max_streams_bidi.is_pending() && w.remaining() >= 16 {
             Frame::MaxStreams {
                 bidirectional: true,
                 max_streams: VarInt::try_from_u64(self.local_max_streams_bidi)?,
             }
             .encode(&mut w)?;
-            self.max_streams_bidi_pending = false;
+            self.flow_signals.max_streams_bidi.on_tx();
             tags.push(SentFrameTag::MaxStreams {
                 bidirectional: true,
             });
             ack_eliciting = true;
         }
 
-        if !tracker_full && self.max_streams_uni_pending && w.remaining() >= 16 {
+        if !tracker_full && self.flow_signals.max_streams_uni.is_pending() && w.remaining() >= 16 {
             Frame::MaxStreams {
                 bidirectional: false,
                 max_streams: VarInt::try_from_u64(self.local_max_streams_uni)?,
             }
             .encode(&mut w)?;
-            self.max_streams_uni_pending = false;
+            self.flow_signals.max_streams_uni.on_tx();
             tags.push(SentFrameTag::MaxStreams {
                 bidirectional: false,
             });
             ack_eliciting = true;
         }
 
-        if !tracker_full && self.streams_blocked_bidi_pending && w.remaining() >= 12 {
+        if !tracker_full
+            && self.flow_signals.streams_blocked_bidi.is_pending()
+            && w.remaining() >= 12
+        {
             Frame::StreamsBlocked {
                 bidirectional: true,
                 max_streams: VarInt::try_from_u64(self.peer_max_streams_bidi)?,
             }
             .encode(&mut w)?;
-            self.streams_blocked_bidi_pending = false;
+            self.flow_signals.streams_blocked_bidi.on_tx();
             tags.push(SentFrameTag::StreamsBlocked {
                 bidirectional: true,
             });
             ack_eliciting = true;
         }
-        if !tracker_full && self.streams_blocked_uni_pending && w.remaining() >= 12 {
+        if !tracker_full
+            && self.flow_signals.streams_blocked_uni.is_pending()
+            && w.remaining() >= 12
+        {
             Frame::StreamsBlocked {
                 bidirectional: false,
                 max_streams: VarInt::try_from_u64(self.peer_max_streams_uni)?,
             }
             .encode(&mut w)?;
-            self.streams_blocked_uni_pending = false;
+            self.flow_signals.streams_blocked_uni.on_tx();
             tags.push(SentFrameTag::StreamsBlocked {
                 bidirectional: false,
             });
@@ -399,10 +408,12 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                                     st.stream_data_blocked_sent = true;
                                     tags.push(SentFrameTag::StreamDataBlocked);
                                     ack_eliciting = true;
-                                } else if conn_budget == 0 && !self.data_blocked_sent {
+                                } else if conn_budget == 0
+                                    && self.flow_signals.data_blocked.can_emit_blocked()
+                                {
                                     Frame::DataBlocked(VarInt::try_from_u64(self.peer_max_data)?)
                                         .encode(&mut w)?;
-                                    self.data_blocked_sent = true;
+                                    self.flow_signals.data_blocked.on_tx();
                                     tags.push(SentFrameTag::DataBlocked);
                                     ack_eliciting = true;
                                 }
@@ -630,7 +641,7 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
         }
 
         let seal_res = (|| -> Result<usize, CoreError> {
-            let keys = self.app_tx.as_ref().ok_or(CoreError::KeysUnavailable)?;
+            let (keys, key_phase) = self.keys.app_tx().ok_or(CoreError::KeysUnavailable)?;
             let mut view = pool.view_mut(buf)?;
             view.truncate(dg_len);
             view.prepend(&[0x30])?;
@@ -645,7 +656,7 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                 view.as_mut_slice(),
                 dcid,
                 false,
-                self.tx_key_phase,
+                key_phase,
                 path_id.as_u32(),
                 pn,
                 pn_len,
@@ -663,7 +674,6 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
 
         let (tx_time, delivered_at_send, delivered_time_at_send) =
             if let Some(p) = self.paths.get_mut(path_id) {
-                use crate::cc::CongestionController;
                 let d_bytes = p.cc.delivered_bytes();
                 let d_time = p.cc.delivered_time();
                 let pacing = Some(p.cc.schedule_tx_time(now, written as u64));

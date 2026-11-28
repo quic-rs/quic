@@ -16,7 +16,9 @@ use crate::varint::{BufWriter, VarInt};
 /// Maximum plaintext buffer assembled for a single outgoing QUIC packet.
 pub(super) const MAX_PACKET_PLAINTEXT: usize = 1500;
 
-impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MAX_INFLIGHT> {
+impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize, C: CongestionController>
+    Connection<MAX_PATHS, MAX_INFLIGHT, C>
+{
     /// Selects a non-abandoned fallback path for control/ACK/PTO packets when `select_tx_path`
     /// returns `None` (e.g., all active paths are cwnd-limited).
     pub(super) fn fallback_tx_path(&self) -> PathId {
@@ -59,9 +61,9 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
         }
 
         if let Some(error_code) = self.close_frame_pending.take() {
-            let space = if self.app_tx.is_some() {
+            let space = if self.keys.has_app_tx() {
                 PacketNumberSpace::ApplicationData
-            } else if self.handshake_tx.is_some() {
+            } else if self.keys.has_handshake_tx() {
                 PacketNumberSpace::Handshake
             } else {
                 PacketNumberSpace::Initial
@@ -100,7 +102,7 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
         }
 
         let hs_idx = PacketNumberSpace::Handshake.index();
-        if self.handshake_tx.is_some()
+        if self.keys.has_handshake_tx()
             && (self.crypto_streams.handshake.send.has_pending(u64::MAX)
                 || self.rx_acks_init_hs[hs_idx].ack_needed
                 || self.pto_probe_init_hs[hs_idx])
@@ -109,11 +111,11 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
             return Ok(Some(tx));
         }
 
-        if self.app_tx.is_some() {
+        if self.keys.has_app_tx() {
             return self.poll_app_tx(pool, now);
         }
 
-        if matches!(self.config.role, Role::Client) && self.zero_rtt_keys.is_some() {
+        if matches!(self.config.role, Role::Client) && self.keys.has_zero_rtt() {
             return self.poll_zero_rtt_tx(pool, now);
         }
 
@@ -220,8 +222,8 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
             let cap = self.config.max_datagram_size.min(SLOT_SIZE);
             let out = view.extend_tail(cap)?;
             let keys = self
-                .zero_rtt_keys
-                .as_ref()
+                .keys
+                .zero_rtt_keys()
                 .ok_or(CoreError::KeysUnavailable)?;
             let written = seal_long_packet(
                 out,
@@ -284,7 +286,7 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                 p.bytes_in_flight = p.bytes_in_flight.saturating_sub(written as u64);
             }
         }
-        self.zero_rtt_max_pn = Some(self.zero_rtt_max_pn.map_or(pn, |m| m.max(pn)));
+        self.keys.record_zero_rtt_pn(pn);
         self.metrics.packets_sent = self.metrics.packets_sent.saturating_add(1);
         self.metrics.bytes_sent = self.metrics.bytes_sent.saturating_add(written as u64);
         self.metrics.zero_rtt_packets_sent = self.metrics.zero_rtt_packets_sent.saturating_add(1);
@@ -576,14 +578,11 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                         pn_len,
                         plaintext,
                         min_initial_len,
-                        &self.initial_tx,
+                        self.keys.initial_tx(),
                     )?
                 }
                 PacketNumberSpace::Handshake => {
-                    let keys = self
-                        .handshake_tx
-                        .as_ref()
-                        .ok_or(CoreError::KeysUnavailable)?;
+                    let keys = self.keys.handshake_tx().ok_or(CoreError::KeysUnavailable)?;
                     seal_long_packet(
                         out,
                         self.config.version,
@@ -599,12 +598,12 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                     )?
                 }
                 PacketNumberSpace::ApplicationData => {
-                    let keys = self.app_tx.as_ref().ok_or(CoreError::KeysUnavailable)?;
+                    let (keys, key_phase) = self.keys.app_tx().ok_or(CoreError::KeysUnavailable)?;
                     seal_short_packet_for_path(
                         out,
                         self.config.remote_cid,
                         false,
-                        self.tx_key_phase,
+                        key_phase,
                         path_id.as_u32(),
                         pn,
                         pn_len,

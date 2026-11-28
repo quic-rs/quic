@@ -1,5 +1,6 @@
 //! Application stream, datagram, and constant-space closed-stream tracking operations.
 
+use crate::cc::CongestionController;
 use crate::connection::{Connection, QueuedDatagram};
 use crate::error::CoreError;
 use crate::multipath::PathId;
@@ -7,7 +8,9 @@ use crate::state::{RecvStreamState, Role, StreamDirection, StreamId};
 use crate::stream::QuicStream;
 use crate::varint::VarInt;
 
-impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MAX_INFLIGHT> {
+impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize, C: CongestionController>
+    Connection<MAX_PATHS, MAX_INFLIGHT, C>
+{
     /// Opens the next locally-initiated QUIC stream in `direction`, enforcing the peer's
     /// `MAX_STREAMS` limit (RFC 9000 §4.6).
     ///
@@ -24,15 +27,16 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
         };
         if seq >= limit {
             match direction {
-                StreamDirection::Bidirectional if !self.streams_blocked_bidi_sent => {
-                    self.streams_blocked_bidi_pending = true;
-                    self.streams_blocked_bidi_sent = true;
+                StreamDirection::Bidirectional => {
+                    self.flow_signals
+                        .streams_blocked_bidi
+                        .queue_blocked_if_idle();
                 }
-                StreamDirection::Unidirectional if !self.streams_blocked_uni_sent => {
-                    self.streams_blocked_uni_pending = true;
-                    self.streams_blocked_uni_sent = true;
+                StreamDirection::Unidirectional => {
+                    self.flow_signals
+                        .streams_blocked_uni
+                        .queue_blocked_if_idle();
                 }
-                _ => {}
             }
             return Err(CoreError::StreamLimitError);
         }
@@ -396,15 +400,16 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
         if seq >= limit {
             if locally_opened {
                 match stream_id.direction() {
-                    StreamDirection::Bidirectional if !self.streams_blocked_bidi_sent => {
-                        self.streams_blocked_bidi_pending = true;
-                        self.streams_blocked_bidi_sent = true;
+                    StreamDirection::Bidirectional => {
+                        self.flow_signals
+                            .streams_blocked_bidi
+                            .queue_blocked_if_idle();
                     }
-                    StreamDirection::Unidirectional if !self.streams_blocked_uni_sent => {
-                        self.streams_blocked_uni_pending = true;
-                        self.streams_blocked_uni_sent = true;
+                    StreamDirection::Unidirectional => {
+                        self.flow_signals
+                            .streams_blocked_uni
+                            .queue_blocked_if_idle();
                     }
-                    _ => {}
                 }
             }
             return Err(CoreError::StreamLimitError);
@@ -452,7 +457,7 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
         let target = self.rx_data_consumed.saturating_add(window);
         if target.saturating_sub(self.local_max_data) >= window / 2 {
             self.local_max_data = target;
-            self.max_data_pending = true;
+            self.flow_signals.max_data.mark_pending();
         }
     }
 
@@ -480,12 +485,12 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                         StreamDirection::Bidirectional => {
                             self.local_max_streams_bidi =
                                 self.local_max_streams_bidi.saturating_add(1);
-                            self.max_streams_bidi_pending = true;
+                            self.flow_signals.max_streams_bidi.mark_pending();
                         }
                         StreamDirection::Unidirectional => {
                             self.local_max_streams_uni =
                                 self.local_max_streams_uni.saturating_add(1);
-                            self.max_streams_uni_pending = true;
+                            self.flow_signals.max_streams_uni.mark_pending();
                         }
                     }
                 }

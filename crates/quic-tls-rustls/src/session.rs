@@ -4,7 +4,9 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use quic_core::{Connection, CoreError, CryptoLevel, Role, TransportParameters};
+use quic_core::{
+    CongestionController, Connection, CoreError, CryptoLevel, Role, TransportParameters,
+};
 use quic_crypto::{CipherSuite, QuicVersion, TrafficSecret};
 use rustls::pki_types::ServerName;
 use rustls::quic::{
@@ -279,9 +281,9 @@ impl TlsSession {
     /// # Errors
     ///
     /// Returns [`TlsError`] on TLS alert/verification failure or protocol error.
-    pub fn drive<const MAX_PATHS: usize, const MAX_INFLIGHT: usize>(
+    pub fn drive<const MAX_PATHS: usize, const MAX_INFLIGHT: usize, C: CongestionController>(
         &mut self,
-        conn: &mut Connection<MAX_PATHS, MAX_INFLIGHT>,
+        conn: &mut Connection<MAX_PATHS, MAX_INFLIGHT, C>,
     ) -> Result<HandshakeStatus, TlsError> {
         self.maybe_install_early_keys(conn)?;
         self.flush_pending_to_conn(conn)?;
@@ -346,9 +348,13 @@ impl TlsSession {
         }
     }
 
-    fn maybe_install_early_keys<const MAX_PATHS: usize, const MAX_INFLIGHT: usize>(
+    fn maybe_install_early_keys<
+        const MAX_PATHS: usize,
+        const MAX_INFLIGHT: usize,
+        C: CongestionController,
+    >(
         &mut self,
-        conn: &mut Connection<MAX_PATHS, MAX_INFLIGHT>,
+        conn: &mut Connection<MAX_PATHS, MAX_INFLIGHT, C>,
     ) -> Result<(), TlsError> {
         if self.early_keys_installed {
             return Ok(());
@@ -389,9 +395,13 @@ impl TlsSession {
         !self.tls.is_handshaking() && self.app_keys_installed
     }
 
-    fn drain_tls_write_queue<const MAX_PATHS: usize, const MAX_INFLIGHT: usize>(
+    fn drain_tls_write_queue<
+        const MAX_PATHS: usize,
+        const MAX_INFLIGHT: usize,
+        C: CongestionController,
+    >(
         &mut self,
-        mut conn: Option<&mut Connection<MAX_PATHS, MAX_INFLIGHT>>,
+        mut conn: Option<&mut Connection<MAX_PATHS, MAX_INFLIGHT, C>>,
     ) -> Result<(), TlsError> {
         loop {
             let mut out = Vec::new();
@@ -452,9 +462,13 @@ impl TlsSession {
         Ok(())
     }
 
-    fn flush_pending_to_conn<const MAX_PATHS: usize, const MAX_INFLIGHT: usize>(
+    fn flush_pending_to_conn<
+        const MAX_PATHS: usize,
+        const MAX_INFLIGHT: usize,
+        C: CongestionController,
+    >(
         &mut self,
-        conn: &mut Connection<MAX_PATHS, MAX_INFLIGHT>,
+        conn: &mut Connection<MAX_PATHS, MAX_INFLIGHT, C>,
     ) -> Result<(), TlsError> {
         for level in [
             CryptoLevel::Initial,
@@ -478,9 +492,13 @@ impl TlsSession {
         Ok(())
     }
 
-    fn maybe_apply_peer_params<const MAX_PATHS: usize, const MAX_INFLIGHT: usize>(
+    fn maybe_apply_peer_params<
+        const MAX_PATHS: usize,
+        const MAX_INFLIGHT: usize,
+        C: CongestionController,
+    >(
         &mut self,
-        conn: &mut Connection<MAX_PATHS, MAX_INFLIGHT>,
+        conn: &mut Connection<MAX_PATHS, MAX_INFLIGHT, C>,
     ) -> Result<(), TlsError> {
         if self.peer_params_applied {
             return Ok(());

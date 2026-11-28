@@ -1,18 +1,16 @@
 //! Receive path: in-place packet opening, coalesced datagrams, and RFC 9001 §6 1-RTT key updates.
 
-use core::mem;
-
 use quic_buf::{RxDatagram, SlabPool};
 use quic_crypto::derive_initial_keys;
 
-use crate::cc::BbrV3;
+use crate::cc::CongestionController;
 use crate::connection::{Connection, ConnectionEvent};
 use crate::error::CoreError;
 use crate::frame::Frame;
 use crate::multipath::{PathContext, PathId, PathState};
 use crate::packet::{
-    LongHeader, LongPacketType, OpenedPacket, PacketHeader, decrypt_short_packet_in_place_for_path,
-    open_packet_in_place, parse_header_prefix, unprotect_short_header,
+    LongHeader, LongPacketType, OpenedPacket, PacketHeader, open_packet_in_place,
+    parse_header_prefix,
 };
 use crate::packet_special::{parse_and_verify_retry_packet, parse_version_negotiation};
 use crate::qlog::QlogEvent;
@@ -20,7 +18,9 @@ use crate::recovery::PacketNumberSpace;
 use crate::state::{ConnectionState, Role};
 use crate::varint::BufReader;
 
-impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MAX_INFLIGHT> {
+impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize, C: CongestionController>
+    Connection<MAX_PATHS, MAX_INFLIGHT, C>
+{
     /// Processes a received datagram (including RFC 9000 §12.2 coalesced packets) in place
     /// inside `pool` and always releases `rx.buf` back to `pool`.
     ///
@@ -96,8 +96,8 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                 {
                     self.config.version = selected;
                     let init_pair = derive_initial_keys(selected, self.original_dcid.as_slice())?;
-                    self.initial_tx = init_pair.client;
-                    self.initial_rx = init_pair.server;
+                    self.keys
+                        .replace_initial_keys(init_pair.client, init_pair.server);
                     self.crypto_streams.requeue_unacked_for_pto(0);
                     self.push_discrete_event(ConnectionEvent::VersionNegotiated(selected))?;
                 }
@@ -156,8 +156,8 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                             self.retry_source_cid = Some(retry.scid);
                             let init_pair =
                                 derive_initial_keys(self.config.version, retry.scid.as_slice())?;
-                            self.initial_tx = init_pair.client;
-                            self.initial_rx = init_pair.server;
+                            self.keys
+                                .replace_initial_keys(init_pair.client, init_pair.server);
                             self.crypto_streams.requeue_unacked_for_pto(0);
                             self.received_retry = true;
                             self.push_discrete_event(ConnectionEvent::RetryReceived)?;
@@ -181,9 +181,9 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                     packet_buf,
                     self.config.local_cid.len(),
                     largest_rx,
-                    &self.initial_rx,
+                    self.keys.initial_rx(),
                 ),
-                (PacketNumberSpace::Handshake, _) => match self.handshake_rx.as_ref() {
+                (PacketNumberSpace::Handshake, _) => match self.keys.handshake_rx() {
                     Some(keys) => open_packet_in_place(
                         packet_buf,
                         self.config.local_cid.len(),
@@ -198,7 +198,7 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                 (PacketNumberSpace::ApplicationData, false) => {
                     if !matches!(self.config.role, Role::Server) {
                         Err(CoreError::InvalidHeader)
-                    } else if let Some(keys) = self.zero_rtt_keys.as_ref() {
+                    } else if let Some(keys) = self.keys.zero_rtt_keys() {
                         open_packet_in_place(
                             packet_buf,
                             self.config.local_cid.len(),
@@ -258,7 +258,7 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                 if self.paths.get(path_id).is_none() {
                     let ctx = PathContext::new_active(
                         path_id,
-                        BbrV3::new(self.config.max_datagram_size as u64, rx.rx_time),
+                        C::new_path(self.config.max_datagram_size as u64, rx.rx_time),
                         false,
                     );
                     let _ = self.paths.insert(ctx);
@@ -393,90 +393,16 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
         path_id: PathId,
         largest_rx: u64,
     ) -> Result<OpenedPacket, CoreError> {
-        let unprotected = {
-            let current_rx = self.app_rx.as_ref().ok_or(CoreError::KeysUnavailable)?;
-            unprotect_short_header(
-                packet_buf,
-                self.config.local_cid.len(),
-                largest_rx,
-                &current_rx.header,
-            )?
-        };
-
-        let pkt_phase = unprotected.header.key_phase;
-        let pn = unprotected.packet_number;
-        let pid_u32 = path_id.as_u32();
-
-        if pkt_phase == self.rx_key_phase {
-            let current_rx = self.app_rx.as_ref().ok_or(CoreError::KeysUnavailable)?;
-            let opened = decrypt_short_packet_in_place_for_path(
-                packet_buf,
-                unprotected,
-                pid_u32,
-                &current_rx.packet,
-            )?;
-            self.app_rx_phase_first_pn = Some(match self.app_rx_phase_first_pn {
-                Some(first) => first.min(pn),
-                None => pn,
-            });
-            return Ok(opened);
-        }
-
-        // Flipped key phase: first check retained previous-phase RX key for reordered packets.
-        if let Some(prev_key) = &self.app_rx_prev
-            && self.app_rx_phase_first_pn.is_some_and(|first| pn < first)
-        {
-            return decrypt_short_packet_in_place_for_path(
-                packet_buf,
-                unprotected,
-                pid_u32,
-                prev_key,
-            );
-        }
-
-        // Otherwise attempt next key phase derivation (only when key_phase bit actually flipped).
-        let rx_secret = self
-            .app_rx_secret
-            .as_ref()
-            .ok_or(CoreError::KeysUnavailable)?;
-        let next_rx_secret = rx_secret.next_secret(self.config.version)?;
-        let next_rx_packet =
-            next_rx_secret.derive_packet_key(self.config.version, self.app_suite)?;
-
-        let opened = decrypt_short_packet_in_place_for_path(
+        let (opened, rotated_tx) = self.keys.open_1rtt_in_place(
+            self.config.version,
             packet_buf,
-            unprotected,
-            pid_u32,
-            &next_rx_packet,
+            self.config.local_cid.len(),
+            path_id.as_u32(),
+            largest_rx,
         )?;
-
-        // AEAD authenticated under the next key phase: commit RX key rotation and retain old key.
-        if let Some(app_rx) = &mut self.app_rx {
-            let old_packet = mem::replace(&mut app_rx.packet, next_rx_packet);
-            self.app_rx_prev = Some(old_packet);
+        if let Some(phase) = rotated_tx {
+            self.pending_key_phase = Some(phase);
         }
-        self.app_rx_secret = Some(next_rx_secret);
-        self.rx_key_phase = pkt_phase;
-        self.app_rx_phase_first_pn = Some(pn);
-
-        // RFC 9001 §6.2: if the peer initiated this key update (`tx_key_phase != rx_key_phase`),
-        // immediately rotate TX keys to the matching key phase in response.
-        if self.tx_key_phase != self.rx_key_phase {
-            let tx_secret = self
-                .app_tx_secret
-                .as_ref()
-                .ok_or(CoreError::KeysUnavailable)?;
-            let next_tx_secret = tx_secret.next_secret(self.config.version)?;
-            let next_tx_packet =
-                next_tx_secret.derive_packet_key(self.config.version, self.app_suite)?;
-            if let Some(app_tx) = &mut self.app_tx {
-                app_tx.packet = next_tx_packet;
-            }
-            self.app_tx_secret = Some(next_tx_secret);
-            self.tx_key_phase = self.rx_key_phase;
-            self.pending_key_phase = Some(self.tx_key_phase);
-        }
-
         Ok(opened)
     }
 }

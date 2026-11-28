@@ -3,6 +3,7 @@
 use quic_buf::{DurationNs, InstantNs};
 use quic_crypto::KeySet;
 
+use crate::cc::CongestionController;
 use crate::cid::ConnectionId;
 use crate::connection::Connection;
 use crate::error::CoreError;
@@ -149,7 +150,9 @@ impl AckFrequencyState {
     }
 }
 
-impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MAX_INFLIGHT> {
+impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize, C: CongestionController>
+    Connection<MAX_PATHS, MAX_INFLIGHT, C>
+{
     /// Issues a new local Connection ID to the peer via a reliable `NEW_CONNECTION_ID` frame,
     /// returning the assigned sequence number.
     ///
@@ -285,22 +288,21 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
         if self.state.is_closed() {
             return Err(CoreError::InvalidStateTransition);
         }
-        self.zero_rtt_keys = Some(keys);
+        self.keys.install_zero_rtt_keys(keys);
         Ok(())
     }
 
     /// Returns `true` if 0-RTT early-data keys are currently installed.
     #[must_use]
     pub const fn has_zero_rtt_keys(&self) -> bool {
-        self.zero_rtt_keys.is_some()
+        self.keys.has_zero_rtt()
     }
 
     /// Handles server 0-RTT rejection on a client by discarding 0-RTT keys, removing rejected
     /// 0-RTT packets from in-flight recovery tracking without triggering congestion loss
     /// (RFC 9002 §6.4), and requeuing unacknowledged early-data stream bytes for 1-RTT retransmission.
     pub fn set_zero_rtt_rejected(&mut self) {
-        self.zero_rtt_keys = None;
-        if let Some(max_pn) = self.zero_rtt_max_pn.take() {
+        if let Some(max_pn) = self.keys.discard_zero_rtt() {
             let paths = &mut self.paths;
             if let Some(sp) = self
                 .app_spaces
