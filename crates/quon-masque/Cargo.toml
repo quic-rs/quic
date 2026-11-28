@@ -1,0 +1,29 @@
+[package]
+name = "quon-masque"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+description = "Sans-I/O MASQUE (CONNECT-UDP RFC 9298 and CONNECT-IP RFC 9484) directly over quon-h3 and quon-core"
+
+[features]
+default = ["std"]
+std = ["quon-buf/std", "quon-core/std", "quon-h3/std"]
+
+[dependencies]
+quon-buf.workspace = true
+quon-core.workspace = true
+quon-h3.workspace = true
+
+[dev-dependencies]
+quon-buf = { workspace = true, features = ["std"] }
+quon-crypto = { workspace = true, features = ["std"] }
+quon-sim = { path = "../quon-sim" }
+quon-tls-rustls = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

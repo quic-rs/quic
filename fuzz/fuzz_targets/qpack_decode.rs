@@ -1,8 +1,8 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use quic_h3::qpack::huffman;
-use quic_h3::{QpackDecoder, QpackEncoder};
+use quon_h3::qpack::huffman;
+use quon_h3::{QpackDecoder, QpackEncoder};
 
 fuzz_target!(|data: &[u8]| {
     let _ = huffman::decode(data);

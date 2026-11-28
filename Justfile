@@ -16,15 +16,15 @@ test:
 
 # Run doc tests across production crates
 doctest:
-    {{raw_cargo}} test --workspace --exclude quic-interop --all-features --doc
+    {{raw_cargo}} test --workspace --exclude quon-interop --all-features --doc
 
 # Strict bare-metal no_std verification (ARM Cortex-M4F, zero alloc)
 no-std-check:
-    {{raw_cargo}} check -p quic-buf -p quic-crypto -p quic-lb -p quic-core --target thumbv7em-none-eabihf --no-default-features
+    {{raw_cargo}} check -p quon-buf -p quon-crypto -p quon-lb -p quon-core -p quon --target thumbv7em-none-eabihf --no-default-features
 
 # WebAssembly target verification (no_std core + no_std/alloc H3/WebTransport/MASQUE)
 wasm-check:
-    {{raw_cargo}} check -p quic-buf -p quic-crypto -p quic-lb -p quic-core -p quic-h3 -p quic-wt -p quic-masque --target wasm32-unknown-unknown --no-default-features
+    {{raw_cargo}} check -p quon-buf -p quon-crypto -p quon-lb -p quon-core -p quon -p quon-h3 -p quon-wt -p quon-masque --target wasm32-unknown-unknown --no-default-features
 
 # Feature powerset check
 features:
@@ -36,7 +36,7 @@ doc:
 
 # Verify zero C/BoringSSL/OpenSSL/aws-lc/ring dependencies across production crates
 pure-rust-check:
-    ! {{raw_cargo}} tree --workspace --exclude quic-interop --all-features | command grep -E '(^|[[:space:]])(boring|openssl|aws-lc|ring|cc|cmake) v'
+    ! {{raw_cargo}} tree --workspace --exclude quon-interop --all-features | command grep -E '(^|[[:space:]])(boring|openssl|aws-lc|ring|cc|cmake) v'
 
 # Windows IOCP / fallback data-plane clippy check
 windows-check:
@@ -48,15 +48,15 @@ msrv:
 
 # Miri Stacked Borrows & Tree Borrows checks on SlabPool and UringDriver slot states
 miri:
-    {{raw_cargo}} +nightly miri test -p quic-buf --all-features
-    MIRIFLAGS="-Zmiri-tree-borrows" {{raw_cargo}} +nightly miri test -p quic-buf --all-features
-    {{raw_cargo}} +nightly miri test -p quic-uring --lib -- --skip linux_sk_reuseport_ebpf
-    MIRIFLAGS="-Zmiri-tree-borrows" {{raw_cargo}} +nightly miri test -p quic-uring --lib -- --skip linux_sk_reuseport_ebpf
+    {{raw_cargo}} +nightly miri test -p quon-buf --all-features
+    MIRIFLAGS="-Zmiri-tree-borrows" {{raw_cargo}} +nightly miri test -p quon-buf --all-features
+    {{raw_cargo}} +nightly miri test -p quon-uring --lib -- --skip linux_sk_reuseport_ebpf
+    MIRIFLAGS="-Zmiri-tree-borrows" {{raw_cargo}} +nightly miri test -p quon-uring --lib -- --skip linux_sk_reuseport_ebpf
 
 # Live privileged Linux kernel eBPF (SO_ATTACH_REUSEPORT_EBPF) and SO_TXTIME (fq qdisc) tests
 ci-privileged:
     for target in "--lib" "--test kernel_ebpf_reuseport" "--test kernel_so_txtime" "--test localhost_uring"; do \
-        bin=$({{raw_cargo}} test -p quic-uring $target --no-run --message-format=json \
+        bin=$({{raw_cargo}} test -p quon-uring $target --no-run --message-format=json \
             | jq -r 'select(.executable != null) | .executable' | tail -n 1); \
         echo "=== sudo -n $target ($bin) ==="; \
         sudo -n "$bin" --nocapture; \
@@ -68,7 +68,7 @@ fuzz-check:
 
 # Run localhost + lossy-link BBRv3 benchmark against quinn-proto
 bench:
-    {{raw_cargo}} run --release -p quic-interop --example bench_vs_quinn
+    {{raw_cargo}} run --release -p quon-interop --example bench_vs_quinn
 
 # Full local CI parity gate
 ci: fmt lint test doctest no-std-check wasm-check features doc pure-rust-check fuzz-check

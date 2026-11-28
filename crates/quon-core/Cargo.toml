@@ -1,0 +1,23 @@
+[package]
+name = "quon-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+description = "Strict no_std Sans-I/O QUIC protocol core with explicit state machines, first-class multipath, RFC 9002 recovery, and BBRv3 pacing"
+
+[features]
+default = []
+alloc = ["quon-crypto/alloc"]
+std = ["alloc", "quon-buf/std", "quon-crypto/std"]
+
+[dependencies]
+quon-buf.workspace = true
+quon-crypto.workspace = true
+
+[lints]
+workspace = true

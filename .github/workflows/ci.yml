@@ -55,11 +55,11 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo nextest run --workspace --all-features --no-fail-fast -j num-cpus
-      - run: cargo test --workspace --exclude quic-interop --all-features --doc
+      - run: cargo test --workspace --exclude quon-interop --all-features --doc
       - run: cargo check --manifest-path fuzz/Cargo.toml
       - name: Verify zero C/BoringSSL dependencies in production crates
         run: |
-          ! cargo tree --workspace --exclude quic-interop --all-features \
+          ! cargo tree --workspace --exclude quon-interop --all-features \
             | grep -E '(^|[[:space:]])(boring|openssl|aws-lc|ring|cc|cmake) v'
 
   rust-windows:
@@ -73,8 +73,8 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@nextest
-      - run: cargo clippy --workspace --exclude quic-interop --all-targets --all-features -- -D warnings
-      - run: cargo nextest run --workspace --exclude quic-interop --all-features --no-fail-fast -j num-cpus
+      - run: cargo clippy --workspace --exclude quon-interop --all-targets --all-features -- -D warnings
+      - run: cargo nextest run --workspace --exclude quon-interop --all-features --no-fail-fast -j num-cpus
 
   privileged-linux-kernel:
     needs: changes
@@ -92,7 +92,7 @@ jobs:
       - name: Run privileged Linux eBPF & SO_TXTIME tests
         run: |
           for target in "--lib" "--test kernel_ebpf_reuseport" "--test kernel_so_txtime" "--test localhost_uring"; do
-            bin=$(cargo test -p quic-uring $target --no-run --message-format=json \
+            bin=$(cargo test -p quon-uring $target --no-run --message-format=json \
               | jq -r 'select(.executable != null) | .executable' | tail -n 1)
             sudo -n "$bin" --nocapture
           done
@@ -108,8 +108,8 @@ jobs:
           targets: thumbv7em-none-eabihf, wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@cargo-hack
-      - run: cargo check -p quic-buf -p quic-crypto -p quic-lb -p quic-core --target thumbv7em-none-eabihf --no-default-features
-      - run: cargo check -p quic-buf -p quic-crypto -p quic-lb -p quic-core -p quic-h3 -p quic-wt -p quic-masque --target wasm32-unknown-unknown --no-default-features
+      - run: cargo check -p quon-buf -p quon-crypto -p quon-lb -p quon-core -p quon --target thumbv7em-none-eabihf --no-default-features
+      - run: cargo check -p quon-buf -p quon-crypto -p quon-lb -p quon-core -p quon -p quon-h3 -p quon-wt -p quon-masque --target wasm32-unknown-unknown --no-default-features
       - run: cargo hack check --workspace --feature-powerset --depth 1
       - env:
           RUSTDOCFLAGS: -D warnings
@@ -135,14 +135,14 @@ jobs:
         with:
           components: miri
       - uses: Swatinem/rust-cache@v2
-      - run: cargo +nightly miri test -p quic-buf --all-features
+      - run: cargo +nightly miri test -p quon-buf --all-features
       - env:
           MIRIFLAGS: -Zmiri-tree-borrows
-        run: cargo +nightly miri test -p quic-buf --all-features
-      - run: cargo +nightly miri test -p quic-uring --lib -- --skip linux_sk_reuseport_ebpf
+        run: cargo +nightly miri test -p quon-buf --all-features
+      - run: cargo +nightly miri test -p quon-uring --lib -- --skip linux_sk_reuseport_ebpf
       - env:
           MIRIFLAGS: -Zmiri-tree-borrows
-        run: cargo +nightly miri test -p quic-uring --lib -- --skip linux_sk_reuseport_ebpf
+        run: cargo +nightly miri test -p quon-uring --lib -- --skip linux_sk_reuseport_ebpf
 
   alls-green:
     if: always()

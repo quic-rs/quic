@@ -1,0 +1,20 @@
+[package]
+name = "quon-sim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Deterministic discrete-event network simulator and end-to-end verification harness for quic-rs"
+
+[dependencies]
+quon-buf = { workspace = true, features = ["std"] }
+quon-crypto = { workspace = true, features = ["std"] }
+quon-core = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+quon-lb = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true

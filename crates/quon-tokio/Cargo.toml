@@ -1,0 +1,24 @@
+[package]
+name = "quon-tokio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+description = "Ergonomic Send + Sync Tokio async adapter over quon-uring's thread-per-core Endpoint runtime"
+
+[dependencies]
+quon-core = { workspace = true, features = ["std"] }
+quon-tls-rustls.workspace = true
+quon-uring.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+quon-tls-rustls = { workspace = true, features = ["test-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "time"] }
+
+[lints]
+workspace = true

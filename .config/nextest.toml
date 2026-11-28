@@ -4,5 +4,5 @@
 io-uring = { max-threads = 1 }
 
 [[profile.default.overrides]]
-filter = 'package(quic-uring) | package(quic-tokio) | package(quic-interop)'
+filter = 'package(quon-uring) | package(quon-tokio) | package(quon-interop)'
 test-group = 'io-uring'

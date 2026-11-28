@@ -1,0 +1,47 @@
+[package]
+name = "quon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+description = "Quon: pure-Rust layered QUIC stack (no_std core, BBRv3/CUBIC, TLS 1.3, io_uring/IOCP, Tokio, HTTP/3, WebTransport, MASQUE)"
+
+[features]
+default = ["std", "tls-rustls", "uring", "tokio", "h3", "wt", "masque"]
+alloc = ["quon-core/alloc", "quon-crypto/alloc"]
+std = [
+    "alloc",
+    "quon-buf/std",
+    "quon-crypto/std",
+    "quon-lb/std",
+    "quon-core/std",
+    "quon-h3?/std",
+    "quon-wt?/std",
+    "quon-masque?/std",
+]
+tls-rustls = ["std", "dep:quon-tls-rustls"]
+uring = ["tls-rustls", "dep:quon-uring"]
+tokio = ["uring", "dep:quon-tokio"]
+h3 = ["alloc", "dep:quon-h3"]
+wt = ["h3", "dep:quon-wt"]
+masque = ["h3", "dep:quon-masque"]
+hw-crypto = ["std", "quon-crypto/hw-crypto", "quon-tls-rustls?/hw-crypto"]
+
+[dependencies]
+quon-buf.workspace = true
+quon-crypto.workspace = true
+quon-lb.workspace = true
+quon-core.workspace = true
+quon-tls-rustls = { workspace = true, optional = true }
+quon-uring = { workspace = true, optional = true }
+quon-tokio = { workspace = true, optional = true }
+quon-h3 = { workspace = true, optional = true }
+quon-wt = { workspace = true, optional = true }
+quon-masque = { workspace = true, optional = true }
+
+[lints]
+workspace = true

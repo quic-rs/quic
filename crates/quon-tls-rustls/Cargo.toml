@@ -1,0 +1,37 @@
+[package]
+name = "quon-tls-rustls"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+description = "Pure-Rust TLS 1.3 QUIC handshake integration for quon-core using rustls + rustls-pure + quon-crypto (zero C/BoringSSL dependencies)"
+
+[features]
+default = []
+hw-crypto = ["quon-crypto/hw-crypto", "dep:rustls-graviola"]
+test-util = ["dep:rcgen", "dep:ed25519-dalek", "dep:getrandom"]
+
+[dependencies]
+quon-core = { workspace = true, features = ["std"] }
+quon-crypto = { workspace = true, features = ["std"] }
+rustls.workspace = true
+rustls-pure.workspace = true
+rustls-graviola = { workspace = true, optional = true }
+zeroize.workspace = true
+rcgen = { workspace = true, optional = true }
+ed25519-dalek = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
+
+[dev-dependencies]
+quon-buf = { workspace = true, features = ["std"] }
+quon-sim = { path = "../quon-sim" }
+rcgen.workspace = true
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+
+[lints]
+workspace = true

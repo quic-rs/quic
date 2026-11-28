@@ -1,5 +1,5 @@
 [package]
-name = "quic-fuzz"
+name = "quon-fuzz"
 version = "0.0.0"
 edition = "2024"
 publish = false
@@ -9,10 +9,10 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-quic-buf = { path = "../crates/quic-buf", features = ["std"] }
-quic-core = { path = "../crates/quic-core", features = ["std"] }
-quic-crypto = { path = "../crates/quic-crypto", features = ["std"] }
-quic-h3 = { path = "../crates/quic-h3", features = ["std"] }
+quon-buf = { path = "../crates/quon-buf", features = ["std"] }
+quon-core = { path = "../crates/quon-core", features = ["std"] }
+quon-crypto = { path = "../crates/quon-crypto", features = ["std"] }
+quon-h3 = { path = "../crates/quon-h3", features = ["std"] }
 
 [[bin]]
 name = "packet_parse"

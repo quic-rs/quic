@@ -2,18 +2,19 @@
 resolver = "3"
 exclude = ["fuzz"]
 members = [
-    "crates/quic-buf",
-    "crates/quic-crypto",
-    "crates/quic-lb",
-    "crates/quic-core",
-    "crates/quic-sim",
-    "crates/quic-tls-rustls",
-    "crates/quic-uring",
-    "crates/quic-tokio",
-    "crates/quic-h3",
-    "crates/quic-wt",
-    "crates/quic-masque",
-    "crates/quic-interop",
+    "crates/quon-buf",
+    "crates/quon-crypto",
+    "crates/quon-lb",
+    "crates/quon-core",
+    "crates/quon-sim",
+    "crates/quon-tls-rustls",
+    "crates/quon-uring",
+    "crates/quon-tokio",
+    "crates/quon-h3",
+    "crates/quon-wt",
+    "crates/quon-masque",
+    "crates/quon",
+    "crates/quon-interop",
 ]
 
 [workspace.package]
@@ -22,16 +23,21 @@ edition = "2024"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/quic-rs/quic"
+keywords = ["quic", "http3", "webtransport", "masque", "io-uring"]
+categories = ["network-programming", "asynchronous"]
 
 [workspace.dependencies]
 # Internal workspace crates
-quic-buf = { path = "crates/quic-buf", default-features = false }
-quic-crypto = { path = "crates/quic-crypto", default-features = false }
-quic-lb = { path = "crates/quic-lb", default-features = false }
-quic-core = { path = "crates/quic-core", default-features = false }
-quic-tls-rustls = { path = "crates/quic-tls-rustls" }
-quic-uring = { path = "crates/quic-uring" }
-quic-h3 = { path = "crates/quic-h3", default-features = false }
+quon-buf = { version = "0.1.0", path = "crates/quon-buf", default-features = false }
+quon-crypto = { version = "0.1.0", path = "crates/quon-crypto", default-features = false }
+quon-lb = { version = "0.1.0", path = "crates/quon-lb", default-features = false }
+quon-core = { version = "0.1.0", path = "crates/quon-core", default-features = false }
+quon-tls-rustls = { version = "0.1.0", path = "crates/quon-tls-rustls" }
+quon-uring = { version = "0.1.0", path = "crates/quon-uring" }
+quon-tokio = { version = "0.1.0", path = "crates/quon-tokio" }
+quon-h3 = { version = "0.1.0", path = "crates/quon-h3", default-features = false }
+quon-wt = { version = "0.1.0", path = "crates/quon-wt", default-features = false }
+quon-masque = { version = "0.1.0", path = "crates/quon-masque", default-features = false }
 http = { version = "1" }
 tokio = { version = "1", default-features = false, features = ["rt", "sync", "time", "io-util"] }
 

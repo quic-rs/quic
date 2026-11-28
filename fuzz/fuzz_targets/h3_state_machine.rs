@@ -1,7 +1,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use quic_h3::{Capsule, H3Frame, Priority, decode_h3_datagram};
+use quon_h3::{Capsule, H3Frame, Priority, decode_h3_datagram};
 
 fuzz_target!(|data: &[u8]| {
     let mut pos = 0usize;

@@ -1,7 +1,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use quic_core::{BufReader, Frame, TransportParameters};
+use quon_core::{BufReader, Frame, TransportParameters};
 
 fuzz_target!(|data: &[u8]| {
     let mut r = BufReader::new(data);

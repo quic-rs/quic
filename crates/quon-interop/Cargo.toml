@@ -1,0 +1,29 @@
+[package]
+name = "quon-interop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "External third-party QUIC and HTTP/3 localhost wire interoperability test suite (quinn-proto + curl/ngtcp2/nghttp3)"
+
+[features]
+default = []
+hw-crypto = ["quon-crypto/hw-crypto", "quon-tls-rustls/hw-crypto"]
+
+[dependencies]
+
+[dev-dependencies]
+bytes = "1"
+quon-buf = { workspace = true, features = ["std"] }
+quon-core = { workspace = true, features = ["std"] }
+quon-crypto = { workspace = true, features = ["std"] }
+quon-h3 = { workspace = true, features = ["std"] }
+quon-tls-rustls = { workspace = true, features = ["test-util"] }
+quon-uring = { path = "../quon-uring" }
+quinn-proto = { version = "0.11", default-features = false, features = ["rustls-ring", "log"] }
+rustls.workspace = true
+
+[lints]
+workspace = true

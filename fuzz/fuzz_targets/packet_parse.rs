@@ -1,8 +1,8 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use quic_core::packet::{decode_packet_number, parse_header_prefix};
-use quic_core::{
+use quon_core::packet::{decode_packet_number, parse_header_prefix};
+use quon_core::{
     ConnectionId, detect_stateless_reset, parse_and_verify_retry_packet, parse_version_negotiation,
 };
 
