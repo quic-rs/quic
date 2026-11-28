@@ -1,10 +1,10 @@
 //! Application stream, datagram, and constant-space closed-stream tracking operations.
 
-use crate::connection::{Connection, MAX_DATAGRAM_PAYLOAD, QueuedDatagram};
+use crate::connection::{Connection, QueuedDatagram};
 use crate::error::CoreError;
 use crate::multipath::PathId;
 use crate::state::{RecvStreamState, Role, StreamDirection, StreamId};
-use crate::stream::{QuicStream, STREAM_BUF_CAP};
+use crate::stream::QuicStream;
 use crate::varint::VarInt;
 
 impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MAX_INFLIGHT> {
@@ -227,27 +227,23 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
         if self.state.is_closed() {
             return Err(CoreError::InvalidStateTransition);
         }
-        let max_len = self.config.max_datagram_payload.min(MAX_DATAGRAM_PAYLOAD);
+        let max_len = self.config.effective_max_datagram_payload();
         if data.len() > max_len {
             return Err(CoreError::BufferTooShort);
         }
-        let mut buf = [0u8; MAX_DATAGRAM_PAYLOAD];
-        buf[..data.len()].copy_from_slice(data);
-        self.datagram_queue.push(QueuedDatagram {
-            path_hint,
-            data: buf,
-            len: data.len(),
-        })
+        self.datagram_queue
+            .push(QueuedDatagram::from_slice(path_hint, data))
     }
 
     /// Pops the next received RFC 9221 `DATAGRAM` into `dst`, returning `Some((path_id, len))`.
     ///
     /// Used primarily in [`StreamDelivery::PullBuffer`](super::StreamDelivery::PullBuffer) mode
-    /// for full-MTU WebTransport and MASQUE datagrams up to [`MAX_DATAGRAM_PAYLOAD`].
+    /// for full-MTU WebTransport and MASQUE datagrams up to [`Self::max_datagram_payload`].
     pub fn recv_datagram(&mut self, dst: &mut [u8]) -> Option<(PathId, usize)> {
         let d = self.rx_datagrams.pop()?;
-        let copy_len = d.len.min(dst.len());
-        dst[..copy_len].copy_from_slice(&d.data[..copy_len]);
+        let src = d.as_slice();
+        let copy_len = src.len().min(dst.len());
+        dst[..copy_len].copy_from_slice(&src[..copy_len]);
         if self.rx_datagrams.is_empty() {
             self.pending_datagram_readable = false;
         }
@@ -291,7 +287,7 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
             }
             StreamDirection::Unidirectional => tp.initial_max_stream_data_uni,
         };
-        raw.min(STREAM_BUF_CAP as u64)
+        raw.min(self.config.effective_stream_buf_capacity() as u64)
     }
 
     pub(super) fn next_seq_for(&self, stream_id: StreamId) -> u64 {
@@ -382,7 +378,8 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                 self.peer_max_stream_data_bidi_remote,
                 self.peer_max_stream_data_uni,
             );
-            self.streams[free_idx] = Some(QuicStream::new(sid, local_limit, peer_limit));
+            let buf_cap = self.config.effective_stream_buf_capacity();
+            self.streams[free_idx] = Some(QuicStream::new(sid, local_limit, peer_limit, buf_cap));
             target_idx = free_idx;
         }
         self.set_next_seq_for(stream_id, seq + 1);

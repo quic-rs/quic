@@ -89,6 +89,8 @@ fn run_tls_handshake(
 fn pure_rust_tls13_handshake_v1_aes_and_v2_chacha20_with_alpn_and_key_update() {
     for (version, suite) in [
         (QuicVersion::V1, CipherSuite::Aes128GcmSha256),
+        (QuicVersion::V1, CipherSuite::Aes256GcmSha384),
+        (QuicVersion::V2, CipherSuite::Aes256GcmSha384),
         (QuicVersion::V2, CipherSuite::ChaCha20Poly1305Sha256),
     ] {
         let (mut sim, client_tls, server_tls) =
@@ -190,4 +192,133 @@ fn pure_rust_tls13_rejects_mismatched_certificate_hostname() {
         err.contains("client drive"),
         "expected client certificate verification failure, got: {err}"
     );
+}
+
+#[test]
+fn pure_rust_tls13_session_resumption_and_zero_rtt_early_data() {
+    let (mut client_tls_cfg, mut server_tls_cfg) =
+        build_test_tls_configs(&[b"h3"], Some(CipherSuite::Aes256GcmSha384));
+    client_tls_cfg.enable_early_data = true;
+    server_tls_cfg.max_early_data_size = u32::MAX;
+
+    // 1. Initial full handshake to receive a TLS 1.3 NewSessionTicket into client_tls_cfg's cache.
+    let c_cid1 = ConnectionId::try_from_slice(&[1, 2, 3, 4, 5, 6, 7, 1]).expect("c1");
+    let s_cid1 = ConnectionId::try_from_slice(&[9, 8, 7, 6, 5, 4, 3, 1]).expect("s1");
+    let c_cfg1 = ConnectionConfig::new(Role::Client, QuicVersion::V1, c_cid1, s_cid1)
+        .with_external_tls()
+        .with_high_throughput_profile();
+    let mut s_cfg1 = ConnectionConfig::new(Role::Server, QuicVersion::V1, s_cid1, c_cid1)
+        .with_external_tls()
+        .with_high_throughput_profile();
+    s_cfg1
+        .local_transport_params
+        .original_destination_connection_id = Some(s_cid1);
+
+    let mut c_tls1 = TlsSession::new_client(
+        &client_tls_cfg,
+        QuicVersion::V1,
+        ServerName::try_from("quic-rs.test").expect("sni"),
+        c_cfg1.local_transport_params,
+    )
+    .expect("c_tls1");
+    let mut s_tls1 = TlsSession::new_server(
+        &server_tls_cfg,
+        QuicVersion::V1,
+        s_cfg1.local_transport_params,
+    )
+    .expect("s_tls1");
+    let mut c1: Connection<4, 64> = Connection::new(c_cfg1, s_cid1, InstantNs::ZERO).expect("c1");
+    let mut s1: Connection<4, 64> = Connection::new(s_cfg1, s_cid1, InstantNs::ZERO).expect("s1");
+    c_tls1.drive(&mut c1).expect("c1 init");
+    s_tls1.drive(&mut s1).expect("s1 init");
+    let mut sim1 = SimHarness::new(c1, s1, 100);
+    for _ in 0..80 {
+        c_tls1.drive(&mut sim1.client).expect("c1");
+        s_tls1.drive(&mut sim1.server).expect("s1");
+        sim1.run_until(sim1.now() + DurationNs::from_millis(15));
+    }
+    assert!(c_tls1.is_complete() && s_tls1.is_complete());
+    assert_eq!(
+        c_tls1.negotiated_suite(),
+        Some(CipherSuite::Aes256GcmSha384)
+    );
+
+    // 2. Second connection reusing `client_tls_cfg` session ticket cache -> 0-RTT early data!
+    let c_cid2 = ConnectionId::try_from_slice(&[1, 2, 3, 4, 5, 6, 7, 2]).expect("c2");
+    let s_cid2 = ConnectionId::try_from_slice(&[9, 8, 7, 6, 5, 4, 3, 2]).expect("s2");
+    let c_cfg2 = ConnectionConfig::new(Role::Client, QuicVersion::V1, c_cid2, s_cid2)
+        .with_external_tls()
+        .with_high_throughput_profile();
+    let mut s_cfg2 = ConnectionConfig::new(Role::Server, QuicVersion::V1, s_cid2, c_cid2)
+        .with_external_tls()
+        .with_high_throughput_profile();
+    s_cfg2
+        .local_transport_params
+        .original_destination_connection_id = Some(s_cid2);
+
+    let mut c_tls2 = TlsSession::new_client(
+        &client_tls_cfg,
+        QuicVersion::V1,
+        ServerName::try_from("quic-rs.test").expect("sni"),
+        c_cfg2.local_transport_params,
+    )
+    .expect("c_tls2");
+    let mut s_tls2 = TlsSession::new_server(
+        &server_tls_cfg,
+        QuicVersion::V1,
+        s_cfg2.local_transport_params,
+    )
+    .expect("s_tls2");
+    let mut c2: Connection<4, 64> = Connection::new(c_cfg2, s_cid2, InstantNs::ZERO).expect("c2");
+    let mut s2: Connection<4, 64> = Connection::new(s_cfg2, s_cid2, InstantNs::ZERO).expect("s2");
+    // Apply remembered server transport parameters for 0-RTT stream limits.
+    c2.apply_peer_transport_params(
+        sim1.client
+            .peer_transport_params()
+            .copied()
+            .expect("remembered server tp"),
+    )
+    .expect("apply remembered tp");
+    c_tls2.drive(&mut c2).expect("c2 init");
+    s_tls2.drive(&mut s2).expect("s2 init");
+
+    assert!(
+        c_tls2.zero_rtt_enabled() && c2.has_zero_rtt_keys(),
+        "resumed client must derive and install 0-RTT keys before first server flight"
+    );
+
+    // Queue 0-RTT early data BEFORE the handshake completes!
+    let early_sid = c2
+        .open_stream(StreamDirection::Bidirectional)
+        .expect("open 0rtt stream");
+    c2.stream_write(early_sid, b"early-data-over-aes256-0rtt", true)
+        .expect("write 0rtt");
+
+    let mut sim2 = SimHarness::new(c2, s2, 200);
+    for _ in 0..80 {
+        c_tls2.drive(&mut sim2.client).expect("c2");
+        s_tls2.drive(&mut sim2.server).expect("s2");
+        sim2.run_until(sim2.now() + DurationNs::from_millis(15));
+    }
+    assert!(c_tls2.is_complete() && s_tls2.is_complete());
+    assert!(
+        c_tls2.is_early_data_accepted(),
+        "server must accept 0-RTT early data on resumed ticket"
+    );
+    assert!(
+        sim2.client.metrics().zero_rtt_packets_sent >= 1,
+        "client must transmit at least one 0-RTT packet"
+    );
+    assert!(
+        sim2.server.metrics().zero_rtt_packets_received >= 1,
+        "server must decrypt at least one 0-RTT packet"
+    );
+
+    let mut rx = [0u8; 64];
+    let (n, fin) = sim2
+        .server
+        .read_stream(early_sid, &mut rx)
+        .expect("server read 0rtt stream");
+    assert!(fin);
+    assert_eq!(&rx[..n], b"early-data-over-aes256-0rtt");
 }

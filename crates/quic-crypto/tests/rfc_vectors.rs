@@ -269,3 +269,76 @@ fn key_phase_update_produces_distinct_keys_and_debug_redacts_secrets() {
     assert_eq!(k0.confidentiality_limit(), 1 << 23);
     assert_eq!(chacha.confidentiality_limit(), 1 << 62);
 }
+
+#[test]
+fn aes_256_gcm_sha384_derivation_protection_hp_and_key_update() {
+    let secret_bytes = [0x9a; 48];
+    let s0 = TrafficSecret::from_slice(&secret_bytes).expect("48-byte SHA-384 secret");
+    assert_eq!(s0.len(), 48);
+    assert!(!s0.is_empty());
+
+    // Mismatched suite length must fail cleanly.
+    assert!(
+        s0.derive_key_set(QuicVersion::V1, CipherSuite::Aes128GcmSha256)
+            .is_err()
+    );
+    let s32 = TrafficSecret::new([0x11; 32]);
+    assert!(
+        s32.derive_key_set(QuicVersion::V1, CipherSuite::Aes256GcmSha384)
+            .is_err()
+    );
+    assert!(TrafficSecret::from_slice(&[0u8; 24]).is_err());
+
+    for version in [QuicVersion::V1, QuicVersion::V2] {
+        let ks0 = s0
+            .derive_key_set(version, CipherSuite::Aes256GcmSha384)
+            .expect("derive AES-256-GCM key set");
+        let s1 = s0.next_secret(version).expect("SHA-384 key update");
+        assert_eq!(s1.len(), 48);
+        let pk1 = s1
+            .derive_packet_key(version, CipherSuite::Aes256GcmSha384)
+            .expect("derive updated AES-256-GCM key");
+
+        let mut payload = *b"aes-256-gcm-sha384-quic-payload!";
+        let aad = b"\x43\x01\x02\x03\x04\x00\x00\x00\x05";
+        let tag = ks0
+            .packet
+            .encrypt_in_place_for_path(2, 42, aad, &mut payload)
+            .expect("encrypt AES-256-GCM");
+        assert!(
+            pk1.decrypt_in_place_for_path(2, 42, aad, &mut payload, &tag)
+                .is_err(),
+            "key update must reject old ciphertext"
+        );
+        ks0.packet
+            .decrypt_in_place_for_path(2, 42, aad, &mut payload, &tag)
+            .expect("decrypt AES-256-GCM");
+        assert_eq!(&payload, b"aes-256-gcm-sha384-quic-payload!");
+
+        // Header protection round-trip with AES-256-ECB.
+        let mut pkt = [0u8; 64];
+        pkt[0] = 0x43; // short header, 4-byte PN
+        pkt[1..5].copy_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
+        pkt[5..9].copy_from_slice(&42u32.to_be_bytes());
+        pkt[9..25].copy_from_slice(&[0x55; 16]);
+        let orig = pkt;
+        apply_hp(&ks0.header, &mut pkt, 5).expect("apply AES-256 HP");
+        assert_ne!(pkt[0..9], orig[0..9]);
+        let pn_len = remove_hp(&ks0.header, &mut pkt, 5).expect("remove AES-256 HP");
+        assert_eq!(pn_len, 4);
+        assert_eq!(pkt, orig);
+    }
+
+    // Stateless reset token & token MAC determinism.
+    let secret = [0x77; 32];
+    let t1 = quic_crypto::derive_stateless_reset_token(&secret, b"cid-1");
+    let t2 = quic_crypto::derive_stateless_reset_token(&secret, b"cid-2");
+    assert_ne!(t1, t2);
+    assert_eq!(
+        t1,
+        quic_crypto::derive_stateless_reset_token(&secret, b"cid-1")
+    );
+    let m1 = quic_crypto::compute_token_mac(&secret, b"retry", b"127.0.0.1:4433");
+    let m2 = quic_crypto::compute_token_mac(&secret, b"retry", b"127.0.0.2:4433");
+    assert_ne!(m1, m2);
+}

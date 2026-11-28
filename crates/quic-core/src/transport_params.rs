@@ -9,6 +9,7 @@ use crate::varint::{BufReader, BufWriter, VarInt};
 /// Transport parameter IDs (RFC 9000 §18.2, RFC 9221 §3, draft-ietf-quic-multipath).
 const TP_ORIGINAL_DESTINATION_CONNECTION_ID: u64 = 0x00;
 const TP_MAX_IDLE_TIMEOUT: u64 = 0x01;
+const TP_STATELESS_RESET_TOKEN: u64 = 0x02;
 const TP_MAX_UDP_PAYLOAD_SIZE: u64 = 0x03;
 const TP_INITIAL_MAX_DATA: u64 = 0x04;
 const TP_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL: u64 = 0x05;
@@ -20,7 +21,9 @@ const TP_ACK_DELAY_EXPONENT: u64 = 0x0a;
 const TP_MAX_ACK_DELAY: u64 = 0x0b;
 const TP_ACTIVE_CONNECTION_ID_LIMIT: u64 = 0x0e;
 const TP_INITIAL_SOURCE_CONNECTION_ID: u64 = 0x0f;
+const TP_RETRY_SOURCE_CONNECTION_ID: u64 = 0x10;
 const TP_MAX_DATAGRAM_FRAME_SIZE: u64 = 0x20;
+const TP_MIN_ACK_DELAY: u64 = 0xff04_de1b;
 const TP_INITIAL_MAX_PATH_ID: u64 = 0x0f73_9bbc_1b66_6d05;
 
 /// Default maximum UDP payload size advertised by RFC 9000 §18.2.
@@ -64,8 +67,14 @@ pub struct TransportParameters {
     pub active_connection_id_limit: u64,
     /// Initial Source Connection ID sent in the first Initial packet.
     pub initial_source_connection_id: Option<ConnectionId>,
+    /// Stateless Reset Token for the initial server CID (server-only, RFC 9000 §18.2).
+    pub stateless_reset_token: Option<[u8; 16]>,
+    /// Retry Source Connection ID echoed after a Retry packet (server-only, RFC 9000 §18.2).
+    pub retry_source_connection_id: Option<ConnectionId>,
     /// RFC 9221 `max_datagram_frame_size` (`Some(n)` enables QUIC DATAGRAM frames).
     pub max_datagram_frame_size: Option<u64>,
+    /// `draft-ietf-quic-ack-frequency` `min_ack_delay` in microseconds (`< 2^24`).
+    pub min_ack_delay_us: Option<u64>,
     /// `draft-ietf-quic-multipath` `initial_max_path_id` (`Some(n)` enables multipath QUIC).
     pub initial_max_path_id: Option<u64>,
 }
@@ -86,7 +95,10 @@ impl Default for TransportParameters {
             max_ack_delay_ms: DEFAULT_MAX_ACK_DELAY_MS,
             active_connection_id_limit: 4,
             initial_source_connection_id: None,
+            stateless_reset_token: None,
+            retry_source_connection_id: None,
             max_datagram_frame_size: Some(1280),
+            min_ack_delay_us: Some(1_000),
             initial_max_path_id: Some(3),
         }
     }
@@ -113,6 +125,11 @@ impl TransportParameters {
         }
         if self.initial_max_streams_bidi > (1u64 << 60)
             || self.initial_max_streams_uni > (1u64 << 60)
+        {
+            return Err(CoreError::InvalidTransportParameter);
+        }
+        if let Some(min_ack) = self.min_ack_delay_us
+            && (min_ack >= (1u64 << 24) || min_ack > self.max_ack_delay_ms.saturating_mul(1_000))
         {
             return Err(CoreError::InvalidTransportParameter);
         }
@@ -195,8 +212,17 @@ impl TransportParameters {
         if let Some(iscid) = self.initial_source_connection_id {
             write_bytes_param(&mut w, TP_INITIAL_SOURCE_CONNECTION_ID, iscid.as_slice())?;
         }
+        if let Some(token) = self.stateless_reset_token {
+            write_bytes_param(&mut w, TP_STATELESS_RESET_TOKEN, &token)?;
+        }
+        if let Some(rscid) = self.retry_source_connection_id {
+            write_bytes_param(&mut w, TP_RETRY_SOURCE_CONNECTION_ID, rscid.as_slice())?;
+        }
         if let Some(dgram_max) = self.max_datagram_frame_size {
             write_varint_param(&mut w, TP_MAX_DATAGRAM_FRAME_SIZE, dgram_max)?;
+        }
+        if let Some(min_ack_delay_us) = self.min_ack_delay_us {
+            write_varint_param(&mut w, TP_MIN_ACK_DELAY, min_ack_delay_us)?;
         }
         if let Some(max_path_id) = self.initial_max_path_id {
             write_varint_param(&mut w, TP_INITIAL_MAX_PATH_ID, max_path_id)?;
@@ -227,7 +253,10 @@ impl TransportParameters {
             max_ack_delay_ms: DEFAULT_MAX_ACK_DELAY_MS,
             active_connection_id_limit: DEFAULT_ACTIVE_CID_LIMIT,
             initial_source_connection_id: None,
+            stateless_reset_token: None,
+            retry_source_connection_id: None,
             max_datagram_frame_size: None,
+            min_ack_delay_us: None,
             initial_max_path_id: None,
         };
 
@@ -255,6 +284,9 @@ impl TransportParameters {
                 TP_INITIAL_SOURCE_CONNECTION_ID => Some(12),
                 TP_MAX_DATAGRAM_FRAME_SIZE => Some(13),
                 TP_INITIAL_MAX_PATH_ID => Some(14),
+                TP_STATELESS_RESET_TOKEN => Some(15),
+                TP_RETRY_SOURCE_CONNECTION_ID => Some(16),
+                TP_MIN_ACK_DELAY => Some(17),
                 _ => None,
             };
             if let Some(b) = bit {
@@ -295,8 +327,22 @@ impl TransportParameters {
                 TP_INITIAL_SOURCE_CONNECTION_ID => {
                     params.initial_source_connection_id = Some(ConnectionId::try_from_slice(val)?);
                 }
+                TP_STATELESS_RESET_TOKEN => {
+                    if val.len() != 16 {
+                        return Err(CoreError::InvalidTransportParameter);
+                    }
+                    let mut token = [0u8; 16];
+                    token.copy_from_slice(val);
+                    params.stateless_reset_token = Some(token);
+                }
+                TP_RETRY_SOURCE_CONNECTION_ID => {
+                    params.retry_source_connection_id = Some(ConnectionId::try_from_slice(val)?);
+                }
                 TP_MAX_DATAGRAM_FRAME_SIZE => {
                     params.max_datagram_frame_size = Some(read_exact_varint(val)?);
+                }
+                TP_MIN_ACK_DELAY => {
+                    params.min_ack_delay_us = Some(read_exact_varint(val)?);
                 }
                 TP_INITIAL_MAX_PATH_ID => {
                     params.initial_max_path_id = Some(read_exact_varint(val)?);

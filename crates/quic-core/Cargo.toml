@@ -9,7 +9,8 @@ description = "Strict no_std Sans-I/O QUIC protocol core with explicit state mac
 
 [features]
 default = []
-std = ["quic-buf/std", "quic-crypto/std"]
+alloc = []
+std = ["alloc", "quic-buf/std", "quic-crypto/std"]
 
 [dependencies]
 quic-buf.workspace = true

@@ -313,11 +313,23 @@ pub(crate) fn encode_tx_cmsgs(
     total_len
 }
 
-/// Extracts an [`EcnCodepoint`] from received `msghdr` control messages (`IP_TOS` / `IPV6_TCLASS`).
+/// Parsed receive-side ancillary metadata (`IP_TOS`/`IPV6_TCLASS` ECN + `SOL_UDP`/`UDP_GRO`).
 #[cfg(target_os = "linux")]
-pub(crate) fn decode_rx_ecn(hdr: &libc::msghdr) -> EcnCodepoint {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RxCmsgMeta {
+    pub(crate) ecn: EcnCodepoint,
+    pub(crate) gro_segment_size: Option<u16>,
+}
+
+/// Extracts ECN codepoint and optional `UDP_GRO` segment size from received `msghdr` cmsgs.
+#[cfg(target_os = "linux")]
+pub(crate) fn decode_rx_cmsgs(hdr: &libc::msghdr) -> RxCmsgMeta {
+    let mut meta = RxCmsgMeta {
+        ecn: EcnCodepoint::NotEct,
+        gro_segment_size: None,
+    };
     if hdr.msg_control.is_null() || hdr.msg_controllen == 0 {
-        return EcnCodepoint::NotEct;
+        return meta;
     }
     // SAFETY: `hdr` was populated by the kernel `IORING_OP_RECVMSG` inside our owned `cmsg_buf`.
     let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(hdr) };
@@ -328,6 +340,8 @@ pub(crate) fn decode_rx_ecn(hdr: &libc::msghdr) -> EcnCodepoint {
         // SAFETY: `CMSG_LEN` is a pure size calculation.
         let min_u8_len = unsafe { libc::CMSG_LEN(1) } as usize;
         // SAFETY: `CMSG_LEN` is a pure size calculation.
+        let min_u16_len = unsafe { libc::CMSG_LEN(size_of::<u16>() as u32) } as usize;
+        // SAFETY: `CMSG_LEN` is a pure size calculation.
         let min_int_len = unsafe { libc::CMSG_LEN(size_of::<libc::c_int>() as u32) } as usize;
 
         if level == libc::IPPROTO_IP
@@ -336,18 +350,34 @@ pub(crate) fn decode_rx_ecn(hdr: &libc::msghdr) -> EcnCodepoint {
         {
             // SAFETY: `cmsg_len >= CMSG_LEN(1)` guarantees at least 1 byte of payload.
             let tos = unsafe { *libc::CMSG_DATA(cmsg) };
-            return EcnCodepoint::from_ip_bits(tos);
-        }
-        if level == libc::IPPROTO_IPV6 && ty == libc::IPV6_TCLASS && cmsg_len >= min_int_len {
+            meta.ecn = EcnCodepoint::from_ip_bits(tos);
+        } else if level == libc::IPPROTO_IPV6 && ty == libc::IPV6_TCLASS && cmsg_len >= min_int_len
+        {
             // SAFETY: `cmsg_len >= CMSG_LEN(sizeof(c_int))` guarantees a full `c_int` payload.
             let tclass =
                 unsafe { std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<libc::c_int>()) };
-            return EcnCodepoint::from_ip_bits((tclass & 0xff) as u8);
+            meta.ecn = EcnCodepoint::from_ip_bits((tclass & 0xff) as u8);
+        } else if level == linux_uapi::SOL_UDP
+            && ty == linux_uapi::UDP_GRO
+            && cmsg_len >= min_u16_len
+        {
+            // SAFETY: `cmsg_len >= CMSG_LEN(sizeof(u16))` guarantees a full `u16` GRO segment size.
+            let seg = unsafe { std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<u16>()) };
+            if seg > 0 {
+                meta.gro_segment_size = Some(seg);
+            }
         }
         // SAFETY: Advances to next cmsg header within `hdr`.
         cmsg = unsafe { libc::CMSG_NXTHDR(hdr, cmsg) };
     }
-    EcnCodepoint::NotEct
+    meta
+}
+
+/// Extracts an [`EcnCodepoint`] from received `msghdr` control messages (`IP_TOS` / `IPV6_TCLASS`).
+#[cfg(target_os = "linux")]
+#[allow(dead_code, reason = "convenience wrapper over decode_rx_cmsgs")]
+pub(crate) fn decode_rx_ecn(hdr: &libc::msghdr) -> EcnCodepoint {
+    decode_rx_cmsgs(hdr).ecn
 }
 
 #[cfg(target_os = "linux")]
@@ -414,5 +444,40 @@ mod tests {
         assert_eq!(saw_gso, Some(1200));
         assert_eq!(saw_ecn, Some(EcnCodepoint::Ect0));
         assert_eq!(decode_rx_ecn(&hdr), EcnCodepoint::Ect0);
+    }
+
+    #[test]
+    fn rx_cmsg_decodes_udp_gro_segment_size_and_ecn() {
+        let mut cmsg_buf = AlignedCmsg::zeroed();
+        // SAFETY: Zeroed `msghdr` populated with our valid `cmsg_buf` slice.
+        let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
+        hdr.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
+        hdr.msg_controllen = cmsg_buf.len();
+
+        // Write IP_TOS (CE = 0x03) + SOL_UDP / UDP_GRO (1280).
+        let mut total = 0usize;
+        // SAFETY: `hdr.msg_control` points to `cmsg_buf` with valid length 96.
+        unsafe {
+            let c1 = libc::CMSG_FIRSTHDR(&hdr);
+            assert!(!c1.is_null());
+            (*c1).cmsg_level = libc::IPPROTO_IP;
+            (*c1).cmsg_type = libc::IP_TOS;
+            (*c1).cmsg_len = libc::CMSG_LEN(1) as _;
+            *libc::CMSG_DATA(c1) = 0x03u8;
+            total += libc::CMSG_SPACE(1) as usize;
+
+            let c2 = libc::CMSG_NXTHDR(&hdr, c1);
+            assert!(!c2.is_null());
+            (*c2).cmsg_level = linux_uapi::SOL_UDP;
+            (*c2).cmsg_type = linux_uapi::UDP_GRO;
+            (*c2).cmsg_len = libc::CMSG_LEN(size_of::<u16>() as u32) as _;
+            std::ptr::write_unaligned(libc::CMSG_DATA(c2).cast::<u16>(), 1280u16);
+            total += libc::CMSG_SPACE(size_of::<u16>() as u32) as usize;
+        }
+        hdr.msg_controllen = total;
+
+        let meta = decode_rx_cmsgs(&hdr);
+        assert_eq!(meta.ecn, EcnCodepoint::Ce);
+        assert_eq!(meta.gro_segment_size, Some(1280));
     }
 }

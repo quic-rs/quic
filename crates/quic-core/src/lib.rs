@@ -16,6 +16,8 @@
 
 #![no_std]
 
+#[cfg(feature = "alloc")]
+extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
@@ -26,6 +28,9 @@ pub mod error;
 pub mod frame;
 pub mod multipath;
 pub mod packet;
+pub mod packet_special;
+pub mod pmtud;
+pub mod qlog;
 pub mod recovery;
 pub mod state;
 pub mod stream;
@@ -36,12 +41,19 @@ pub use cc::{BbrPhase, BbrV3, CongestionController, ProbeBwCycle};
 pub use cid::ConnectionId;
 pub use connection::{
     Connection, ConnectionConfig, ConnectionEvent, CryptoLevel, MAX_DATAGRAM_PAYLOAD,
-    MAX_INLINE_PAYLOAD, StreamDelivery, TlsMode,
+    MAX_INLINE_PAYLOAD, MAX_PEER_RESET_TOKENS, StreamDelivery, TlsMode,
 };
 pub use error::CoreError;
 pub use frame::{AckFrame, AckRange, EcnCounts, Frame};
 pub use multipath::{PathContext, PathId, PathScheduler, PathState, PathStats, PathTable};
 pub use packet::{LongHeader, LongPacketType, PacketHeader, ShortHeader};
+pub use packet_special::{
+    MAX_RETRY_TOKEN_LEN, MIN_STATELESS_RESET_LEN, RetryPacket, RetryTokenCodec, ValidatedToken,
+    VersionNegotiationPacket, detect_stateless_reset, encode_retry_packet, encode_stateless_reset,
+    encode_version_negotiation, parse_and_verify_retry_packet, parse_version_negotiation,
+};
+pub use pmtud::{BASE_PMTU, Dplpmtud, PmtudState};
+pub use qlog::{ConnectionMetrics, NoopQlogSink, QlogEvent, QlogSink};
 pub use recovery::{AckOutcome, PacketNumberSpace, RttEstimator, SentPacketTracker};
 pub use state::{
     ConnectionState, RecvStreamState, Role, SendStreamState, StreamDirection, StreamId,

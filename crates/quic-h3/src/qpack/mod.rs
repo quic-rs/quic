@@ -1,11 +1,14 @@
 //! RFC 9204 QPACK header compression: static table, dynamic table, encoder/decoder stream
 //! instructions, and field section codec.
 
+mod dynamic;
 pub mod huffman;
 pub mod static_table;
 
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
+
+pub use dynamic::QpackDecodeOutcome;
 
 use crate::conn::Header;
 use crate::error::{H3Error, H3ErrorCode};
@@ -186,7 +189,11 @@ impl QpackDynamicTable {
 #[derive(Debug, Clone)]
 pub struct QpackEncoder {
     table: QpackDynamicTable,
+    peer_max_table_capacity: usize,
     huffman: bool,
+    max_blocked_streams: u64,
+    known_received_count: u64,
+    stream_rics: BTreeMap<u64, Vec<(u64, u64)>>,
 }
 
 impl Default for QpackEncoder {
@@ -201,7 +208,11 @@ impl QpackEncoder {
     pub const fn new(max_capacity: usize) -> Self {
         Self {
             table: QpackDynamicTable::new(max_capacity),
+            peer_max_table_capacity: max_capacity,
             huffman: true,
+            max_blocked_streams: 0,
+            known_received_count: 0,
+            stream_rics: BTreeMap::new(),
         }
     }
 
@@ -309,10 +320,11 @@ impl QpackDecoder {
                         .as_bytes()
                         .to_vec()
                 } else {
+                    let delta = idx.checked_add(1).ok_or(H3Error::InvalidQpackIndex)?;
                     let abs = self
                         .table
                         .insert_count()
-                        .checked_sub(idx + 1)
+                        .checked_sub(delta)
                         .ok_or(H3Error::InvalidQpackIndex)?;
                     self.table
                         .get_absolute(abs)
@@ -343,7 +355,9 @@ impl QpackDecoder {
                     Err(H3Error::Incomplete) => break,
                     Err(e) => return Err(e),
                 };
-                self.table.set_capacity(cap as usize)?;
+                let cap_usize = usize::try_from(cap)
+                    .map_err(|_| H3Error::Protocol(H3ErrorCode::QpackEncoderStreamError))?;
+                self.table.set_capacity(cap_usize)?;
                 pos += n;
             } else {
                 // Duplicate (0 0 0 Index(5+)).
@@ -352,10 +366,11 @@ impl QpackDecoder {
                     Err(H3Error::Incomplete) => break,
                     Err(e) => return Err(e),
                 };
+                let delta = idx.checked_add(1).ok_or(H3Error::InvalidQpackIndex)?;
                 let abs = self
                     .table
                     .insert_count()
-                    .checked_sub(idx + 1)
+                    .checked_sub(delta)
                     .ok_or(H3Error::InvalidQpackIndex)?;
                 let (name, val) = self
                     .table
@@ -379,40 +394,21 @@ impl QpackDecoder {
         let sign_bit = (*input.get(n1).ok_or(H3Error::Incomplete)? & 0x80) != 0;
         let (delta_base, n2) = decode_prefixed_int(&input[n1..], 7)?;
 
-        let req_insert_count = if enc_ric == 0 {
-            0
-        } else {
-            // RFC 9204 §4.5.1.1 decoding of Required Insert Count.
-            let max_entries = (self.table.max_capacity / ENTRY_OVERHEAD) as u64;
-            if max_entries == 0 {
-                return Err(H3Error::Protocol(H3ErrorCode::QpackDecompressionFailed));
-            }
-            let full_range = 2 * max_entries;
-            if enc_ric > full_range {
-                return Err(H3Error::Protocol(H3ErrorCode::QpackDecompressionFailed));
-            }
-            let max_value = self.table.insert_count() + max_entries;
-            let max_wrapped = (max_value / full_range) * full_range;
-            let mut ric = max_wrapped + enc_ric - 1;
-            if ric > max_value {
-                if ric <= full_range {
-                    return Err(H3Error::Protocol(H3ErrorCode::QpackDecompressionFailed));
-                }
-                ric -= full_range;
-            }
-            if ric == 0 || ric > self.table.insert_count() {
-                return Err(H3Error::Protocol(H3ErrorCode::QpackDecompressionFailed));
-            }
-            ric
-        };
+        let req_insert_count = self.decode_required_insert_count(enc_ric)?;
+        if req_insert_count > self.table.insert_count() {
+            return Err(H3Error::Protocol(H3ErrorCode::QpackDecompressionFailed));
+        }
 
         let base = if !sign_bit {
             req_insert_count
                 .checked_add(delta_base)
                 .ok_or(H3Error::Protocol(H3ErrorCode::QpackDecompressionFailed))?
         } else {
+            let sub = delta_base
+                .checked_add(1)
+                .ok_or(H3Error::Protocol(H3ErrorCode::QpackDecompressionFailed))?;
             req_insert_count
-                .checked_sub(delta_base + 1)
+                .checked_sub(sub)
                 .ok_or(H3Error::Protocol(H3ErrorCode::QpackDecompressionFailed))?
         };
 
@@ -432,9 +428,8 @@ impl QpackDecoder {
                         .ok_or(H3Error::InvalidQpackIndex)?;
                     headers.push(Header::new(name.as_bytes(), value.as_bytes()));
                 } else {
-                    let abs = base
-                        .checked_sub(idx + 1)
-                        .ok_or(H3Error::InvalidQpackIndex)?;
+                    let delta = idx.checked_add(1).ok_or(H3Error::InvalidQpackIndex)?;
+                    let abs = base.checked_sub(delta).ok_or(H3Error::InvalidQpackIndex)?;
                     if abs >= req_insert_count {
                         return Err(H3Error::Protocol(H3ErrorCode::QpackDecompressionFailed));
                     }
@@ -458,9 +453,8 @@ impl QpackDecoder {
                         .as_bytes()
                         .to_vec()
                 } else {
-                    let abs = base
-                        .checked_sub(idx + 1)
-                        .ok_or(H3Error::InvalidQpackIndex)?;
+                    let delta = idx.checked_add(1).ok_or(H3Error::InvalidQpackIndex)?;
+                    let abs = base.checked_sub(delta).ok_or(H3Error::InvalidQpackIndex)?;
                     if abs >= req_insert_count {
                         return Err(H3Error::Protocol(H3ErrorCode::QpackDecompressionFailed));
                     }
@@ -511,6 +505,42 @@ impl QpackDecoder {
         }
 
         Ok(headers)
+    }
+
+    /// Decodes RFC 9204 §4.5.1.1 `Encoded Required Insert Count` using checked arithmetic.
+    pub(super) fn decode_required_insert_count(&self, enc_ric: u64) -> Result<u64, H3Error> {
+        if enc_ric == 0 {
+            return Ok(0);
+        }
+        let max_entries = (self.table.max_capacity / ENTRY_OVERHEAD) as u64;
+        if max_entries == 0 {
+            return Err(H3Error::Protocol(H3ErrorCode::QpackDecompressionFailed));
+        }
+        let full_range = max_entries
+            .checked_mul(2)
+            .ok_or(H3Error::Protocol(H3ErrorCode::QpackDecompressionFailed))?;
+        if enc_ric > full_range {
+            return Err(H3Error::Protocol(H3ErrorCode::QpackDecompressionFailed));
+        }
+        let max_value = self
+            .table
+            .insert_count()
+            .checked_add(max_entries)
+            .ok_or(H3Error::Protocol(H3ErrorCode::QpackDecompressionFailed))?;
+        let max_wrapped = (max_value / full_range) * full_range;
+        let mut ric = max_wrapped
+            .checked_add(enc_ric - 1)
+            .ok_or(H3Error::Protocol(H3ErrorCode::QpackDecompressionFailed))?;
+        if ric > max_value {
+            if ric <= full_range {
+                return Err(H3Error::Protocol(H3ErrorCode::QpackDecompressionFailed));
+            }
+            ric -= full_range;
+        }
+        if ric == 0 {
+            return Err(H3Error::Protocol(H3ErrorCode::QpackDecompressionFailed));
+        }
+        Ok(ric)
     }
 }
 

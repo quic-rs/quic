@@ -26,6 +26,8 @@ const FRAME_SETTINGS: u64 = 0x04;
 const FRAME_PUSH_PROMISE: u64 = 0x05;
 const FRAME_GOAWAY: u64 = 0x07;
 const FRAME_MAX_PUSH_ID: u64 = 0x0d;
+const FRAME_PRIORITY_UPDATE_REQUEST: u64 = 0x0f0700;
+const FRAME_PRIORITY_UPDATE_PUSH: u64 = 0x0f0701;
 
 const SETTINGS_QPACK_MAX_TABLE_CAPACITY: u64 = 0x01;
 const SETTINGS_MAX_FIELD_SECTION_SIZE: u64 = 0x06;
@@ -91,6 +93,15 @@ pub enum H3Frame {
     GoAway(u64),
     /// `MAX_PUSH_ID` (`0x0d`).
     MaxPushId(u64),
+    /// `PRIORITY_UPDATE` frame (RFC 9218 §7.1, types `0x0f0700` request / `0x0f0701` push).
+    PriorityUpdate {
+        /// Prioritized request stream ID or push ID.
+        prioritized_element_id: u64,
+        /// RFC 9218 Structured Field Dictionary priority value (e.g. `b"u=1, i"`).
+        priority_field_value: Vec<u8>,
+        /// Whether this targets a push stream (`0x0f0701`) vs request stream (`0x0f0700`).
+        is_push: bool,
+    },
     /// Unknown/GREASE extension frame (ignored per RFC 9114 §7.2.8).
     Unknown {
         /// Frame type identifier.
@@ -194,6 +205,23 @@ impl H3Frame {
                 push_varint(out, payload.len() as u64)?;
                 out.extend_from_slice(&payload);
             }
+            Self::PriorityUpdate {
+                prioritized_element_id,
+                priority_field_value,
+                is_push,
+            } => {
+                let mut payload = Vec::with_capacity(priority_field_value.len() + 8);
+                push_varint(&mut payload, *prioritized_element_id)?;
+                payload.extend_from_slice(priority_field_value);
+                let ft = if *is_push {
+                    FRAME_PRIORITY_UPDATE_PUSH
+                } else {
+                    FRAME_PRIORITY_UPDATE_REQUEST
+                };
+                push_varint(out, ft)?;
+                push_varint(out, payload.len() as u64)?;
+                out.extend_from_slice(&payload);
+            }
             Self::Unknown {
                 frame_type,
                 payload,
@@ -279,6 +307,22 @@ impl H3Frame {
                     return Err(H3Error::Protocol(H3ErrorCode::FrameError));
                 }
                 Self::MaxPushId(id)
+            }
+            FRAME_PRIORITY_UPDATE_REQUEST | FRAME_PRIORITY_UPDATE_PUSH => {
+                let mut pr = BufReader::new(payload);
+                let id = pr
+                    .read_varint()
+                    .map_err(|_| H3Error::Protocol(H3ErrorCode::FrameError))?
+                    .into_inner();
+                let rem = pr.remaining();
+                let field_val = pr
+                    .read_bytes(rem)
+                    .map_err(|_| H3Error::Protocol(H3ErrorCode::FrameError))?;
+                Self::PriorityUpdate {
+                    prioritized_element_id: id,
+                    priority_field_value: field_val.to_vec(),
+                    is_push: frame_type == FRAME_PRIORITY_UPDATE_PUSH,
+                }
             }
             // RFC 9114 §7.2.8: HTTP/2 reserved frame types 0x02, 0x06, 0x08, 0x09 are forbidden.
             0x02 | 0x06 | 0x08 | 0x09 => {

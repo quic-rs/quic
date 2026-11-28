@@ -6,15 +6,15 @@ use crate::state::StreamId;
 use crate::varint::{BufReader, BufWriter, VARINT_MAX, VarInt};
 
 use super::{
-    AckFrame, AckRange, EcnCounts, FRAME_ACK, FRAME_ACK_ECN, FRAME_CONNECTION_CLOSE_APP,
-    FRAME_CONNECTION_CLOSE_TRANSPORT, FRAME_CRYPTO, FRAME_DATA_BLOCKED, FRAME_DATAGRAM,
-    FRAME_DATAGRAM_LEN, FRAME_HANDSHAKE_DONE, FRAME_MAX_DATA, FRAME_MAX_STREAM_DATA,
-    FRAME_MAX_STREAMS_BIDI, FRAME_MAX_STREAMS_UNI, FRAME_NEW_CONNECTION_ID, FRAME_NEW_TOKEN,
-    FRAME_PADDING, FRAME_PATH_ABANDON, FRAME_PATH_ACK, FRAME_PATH_ACK_ECN, FRAME_PATH_CHALLENGE,
-    FRAME_PATH_RESPONSE, FRAME_PATH_STATUS_AVAILABLE, FRAME_PATH_STATUS_BACKUP, FRAME_PING,
-    FRAME_RESET_STREAM, FRAME_RETIRE_CONNECTION_ID, FRAME_STOP_SENDING, FRAME_STREAM_BASE,
-    FRAME_STREAM_DATA_BLOCKED, FRAME_STREAMS_BLOCKED_BIDI, FRAME_STREAMS_BLOCKED_UNI, Frame,
-    MAX_ACK_RANGES,
+    AckFrame, AckRange, EcnCounts, FRAME_ACK, FRAME_ACK_ECN, FRAME_ACK_FREQUENCY,
+    FRAME_CONNECTION_CLOSE_APP, FRAME_CONNECTION_CLOSE_TRANSPORT, FRAME_CRYPTO, FRAME_DATA_BLOCKED,
+    FRAME_DATAGRAM, FRAME_DATAGRAM_LEN, FRAME_HANDSHAKE_DONE, FRAME_IMMEDIATE_ACK, FRAME_MAX_DATA,
+    FRAME_MAX_STREAM_DATA, FRAME_MAX_STREAMS_BIDI, FRAME_MAX_STREAMS_UNI, FRAME_NEW_CONNECTION_ID,
+    FRAME_NEW_TOKEN, FRAME_PADDING, FRAME_PATH_ABANDON, FRAME_PATH_ACK, FRAME_PATH_ACK_ECN,
+    FRAME_PATH_CHALLENGE, FRAME_PATH_RESPONSE, FRAME_PATH_STATUS_AVAILABLE,
+    FRAME_PATH_STATUS_BACKUP, FRAME_PING, FRAME_RESET_STREAM, FRAME_RETIRE_CONNECTION_ID,
+    FRAME_STOP_SENDING, FRAME_STREAM_BASE, FRAME_STREAM_DATA_BLOCKED, FRAME_STREAMS_BLOCKED_BIDI,
+    FRAME_STREAMS_BLOCKED_UNI, Frame, MAX_ACK_RANGES,
 };
 
 impl<'a> Frame<'a> {
@@ -186,6 +186,19 @@ impl<'a> Frame<'a> {
                 w.write_bytes(reason)
             }
             Self::HandshakeDone => w.write_u8(FRAME_HANDSHAKE_DONE as u8),
+            Self::ImmediateAck => w.write_u8(FRAME_IMMEDIATE_ACK as u8),
+            Self::AckFrequency {
+                sequence_number,
+                ack_eliciting_threshold,
+                request_max_ack_delay_us,
+                reordering_threshold,
+            } => {
+                w.write_varint(VarInt::try_from_u64(FRAME_ACK_FREQUENCY)?)?;
+                w.write_varint(sequence_number)?;
+                w.write_varint(ack_eliciting_threshold)?;
+                w.write_varint(request_max_ack_delay_us)?;
+                w.write_varint(reordering_threshold)
+            }
             Self::Datagram { data } => {
                 w.write_u8(FRAME_DATAGRAM_LEN as u8)?;
                 w.write_varint(VarInt::try_from(data.len())?)?;
@@ -397,6 +410,13 @@ impl<'a> Frame<'a> {
                 })
             }
             FRAME_HANDSHAKE_DONE => Ok(Self::HandshakeDone),
+            FRAME_IMMEDIATE_ACK => Ok(Self::ImmediateAck),
+            FRAME_ACK_FREQUENCY => Ok(Self::AckFrequency {
+                sequence_number: r.read_varint()?,
+                ack_eliciting_threshold: r.read_varint()?,
+                request_max_ack_delay_us: r.read_varint()?,
+                reordering_threshold: r.read_varint()?,
+            }),
             FRAME_DATAGRAM => {
                 let rem = r.remaining();
                 let data = r.read_bytes(rem)?;

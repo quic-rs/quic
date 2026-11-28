@@ -3,7 +3,7 @@
 use core::fmt;
 
 use hkdf::Hkdf;
-use sha2::Sha256;
+use sha2::{Sha256, Sha384};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::aead::{AEAD_IV_LEN, PacketKey};
@@ -90,8 +90,21 @@ impl QuicVersion {
 pub enum CipherSuite {
     /// `TLS_AES_128_GCM_SHA256` (mandatory for Initial packets).
     Aes128GcmSha256,
+    /// `TLS_AES_256_GCM_SHA384`.
+    Aes256GcmSha384,
     /// `TLS_CHACHA20_POLY1305_SHA256`.
     ChaCha20Poly1305Sha256,
+}
+
+impl CipherSuite {
+    /// Returns the expected TLS 1.3 traffic secret length in bytes (`32` for SHA-256, `48` for SHA-384).
+    #[must_use]
+    pub const fn secret_len(self) -> usize {
+        match self {
+            Self::Aes128GcmSha256 | Self::ChaCha20Poly1305Sha256 => 32,
+            Self::Aes256GcmSha384 => 48,
+        }
+    }
 }
 
 /// Complete key material for a single direction and encryption level.
@@ -112,46 +125,109 @@ pub struct InitialKeyPair {
     pub server: KeySet,
 }
 
-/// 32-byte SHA-256 TLS 1.3 / QUIC traffic secret supporting key-phase updates (RFC 9001 §6).
+/// SHA-256 (32-byte) or SHA-384 (48-byte) TLS 1.3 / QUIC traffic secret supporting
+/// key-phase updates (RFC 9001 §6).
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct TrafficSecret {
-    secret: [u8; 32],
+    secret: [u8; 48],
+    len: u8,
 }
 
 impl fmt::Debug for TrafficSecret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TrafficSecret")
+            .field("len", &self.len)
             .field("secret", &"<redacted>")
             .finish()
     }
 }
 
 impl TrafficSecret {
-    /// Wraps a 32-byte traffic secret.
+    /// Wraps a 32-byte SHA-256 traffic secret.
     #[must_use]
     pub const fn new(secret: [u8; 32]) -> Self {
-        Self { secret }
+        let mut buf = [0u8; 48];
+        let mut i = 0;
+        while i < 32 {
+            buf[i] = secret[i];
+            i += 1;
+        }
+        Self {
+            secret: buf,
+            len: 32,
+        }
+    }
+
+    /// Wraps a 48-byte SHA-384 traffic secret (for `TLS_AES_256_GCM_SHA384`).
+    #[must_use]
+    pub const fn new_sha384(secret: [u8; 48]) -> Self {
+        Self { secret, len: 48 }
+    }
+
+    /// Wraps a 32-byte (SHA-256) or 48-byte (SHA-384) traffic secret slice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CryptoError::InvalidKeyLength`] if `bytes.len()` is neither 32 nor 48.
+    pub fn from_slice(bytes: &[u8]) -> Result<Self, CryptoError> {
+        match bytes.len() {
+            32 => {
+                let mut buf = [0u8; 32];
+                buf.copy_from_slice(bytes);
+                let out = Self::new(buf);
+                buf.zeroize();
+                Ok(out)
+            }
+            48 => {
+                let mut buf = [0u8; 48];
+                buf.copy_from_slice(bytes);
+                let out = Self::new_sha384(buf);
+                buf.zeroize();
+                Ok(out)
+            }
+            _ => Err(CryptoError::InvalidKeyLength),
+        }
+    }
+
+    /// Returns the length of this secret in bytes (`32` or `48`).
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    /// Returns `true` if this secret has zero length (always `false` for valid secrets).
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.secret[..self.len as usize]
     }
 
     /// Derives packet and header protection keys from this traffic secret.
     ///
     /// # Errors
     ///
-    /// Returns [`CryptoError::KeyDerivationFailed`] if HKDF expansion fails.
+    /// Returns [`CryptoError::InvalidKeyLength`] if the secret length does not match `suite`,
+    /// or [`CryptoError::KeyDerivationFailed`] if HKDF expansion fails.
     pub fn derive_key_set(
         &self,
         version: QuicVersion,
         suite: CipherSuite,
     ) -> Result<KeySet, CryptoError> {
+        if self.len() != suite.secret_len() {
+            return Err(CryptoError::InvalidKeyLength);
+        }
         let mut iv = [0u8; AEAD_IV_LEN];
-        hkdf_expand_label(&self.secret, version.iv_label(), &mut iv)?;
 
         match suite {
             CipherSuite::Aes128GcmSha256 => {
+                hkdf_expand_label(self.as_bytes(), version.iv_label(), &mut iv)?;
                 let mut key = [0u8; 16];
                 let mut hp = [0u8; 16];
-                hkdf_expand_label(&self.secret, version.key_label(), &mut key)?;
-                hkdf_expand_label(&self.secret, version.hp_label(), &mut hp)?;
+                hkdf_expand_label(self.as_bytes(), version.key_label(), &mut key)?;
+                hkdf_expand_label(self.as_bytes(), version.hp_label(), &mut hp)?;
                 let set = KeySet {
                     packet: PacketKey::new_aes_128_gcm(key, iv),
                     header: HeaderProtectionKey::new_aes_128(hp),
@@ -161,11 +237,27 @@ impl TrafficSecret {
                 iv.zeroize();
                 Ok(set)
             }
-            CipherSuite::ChaCha20Poly1305Sha256 => {
+            CipherSuite::Aes256GcmSha384 => {
+                hkdf_expand_label_sha384(self.as_bytes(), version.iv_label(), &mut iv)?;
                 let mut key = [0u8; 32];
                 let mut hp = [0u8; 32];
-                hkdf_expand_label(&self.secret, version.key_label(), &mut key)?;
-                hkdf_expand_label(&self.secret, version.hp_label(), &mut hp)?;
+                hkdf_expand_label_sha384(self.as_bytes(), version.key_label(), &mut key)?;
+                hkdf_expand_label_sha384(self.as_bytes(), version.hp_label(), &mut hp)?;
+                let set = KeySet {
+                    packet: PacketKey::new_aes_256_gcm(key, iv),
+                    header: HeaderProtectionKey::new_aes_256(hp),
+                };
+                key.zeroize();
+                hp.zeroize();
+                iv.zeroize();
+                Ok(set)
+            }
+            CipherSuite::ChaCha20Poly1305Sha256 => {
+                hkdf_expand_label(self.as_bytes(), version.iv_label(), &mut iv)?;
+                let mut key = [0u8; 32];
+                let mut hp = [0u8; 32];
+                hkdf_expand_label(self.as_bytes(), version.key_label(), &mut key)?;
+                hkdf_expand_label(self.as_bytes(), version.hp_label(), &mut hp)?;
                 let set = KeySet {
                     packet: PacketKey::new_chacha20_poly1305(key, iv),
                     header: HeaderProtectionKey::new_chacha20(hp),
@@ -187,35 +279,46 @@ impl TrafficSecret {
     ///
     /// Returns [`CryptoError::KeyDerivationFailed`] if HKDF expansion fails.
     pub fn next_secret(&self, version: QuicVersion) -> Result<Self, CryptoError> {
-        let mut next = [0u8; 32];
-        hkdf_expand_label(&self.secret, version.ku_label(), &mut next)?;
-        Ok(Self { secret: next })
+        self.derive_sub_secret(version.ku_label())
     }
 
     /// Derives only the AEAD [`PacketKey`] (used during 1-RTT key updates where HP stays fixed).
     ///
     /// # Errors
     ///
-    /// Returns [`CryptoError::KeyDerivationFailed`] if HKDF expansion fails.
+    /// Returns [`CryptoError::InvalidKeyLength`] if the secret length does not match `suite`,
+    /// or [`CryptoError::KeyDerivationFailed`] if HKDF expansion fails.
     pub fn derive_packet_key(
         &self,
         version: QuicVersion,
         suite: CipherSuite,
     ) -> Result<PacketKey, CryptoError> {
+        if self.len() != suite.secret_len() {
+            return Err(CryptoError::InvalidKeyLength);
+        }
         let mut iv = [0u8; AEAD_IV_LEN];
-        hkdf_expand_label(&self.secret, version.iv_label(), &mut iv)?;
 
         let pkt = match suite {
             CipherSuite::Aes128GcmSha256 => {
+                hkdf_expand_label(self.as_bytes(), version.iv_label(), &mut iv)?;
                 let mut key = [0u8; 16];
-                hkdf_expand_label(&self.secret, version.key_label(), &mut key)?;
+                hkdf_expand_label(self.as_bytes(), version.key_label(), &mut key)?;
                 let pk = PacketKey::new_aes_128_gcm(key, iv);
                 key.zeroize();
                 pk
             }
-            CipherSuite::ChaCha20Poly1305Sha256 => {
+            CipherSuite::Aes256GcmSha384 => {
+                hkdf_expand_label_sha384(self.as_bytes(), version.iv_label(), &mut iv)?;
                 let mut key = [0u8; 32];
-                hkdf_expand_label(&self.secret, version.key_label(), &mut key)?;
+                hkdf_expand_label_sha384(self.as_bytes(), version.key_label(), &mut key)?;
+                let pk = PacketKey::new_aes_256_gcm(key, iv);
+                key.zeroize();
+                pk
+            }
+            CipherSuite::ChaCha20Poly1305Sha256 => {
+                hkdf_expand_label(self.as_bytes(), version.iv_label(), &mut iv)?;
+                let mut key = [0u8; 32];
+                hkdf_expand_label(self.as_bytes(), version.key_label(), &mut key)?;
                 let pk = PacketKey::new_chacha20_poly1305(key, iv);
                 key.zeroize();
                 pk
@@ -231,10 +334,43 @@ impl TrafficSecret {
     ///
     /// Returns [`CryptoError::KeyDerivationFailed`] if HKDF expansion fails.
     pub fn derive_sub_secret(&self, label: &[u8]) -> Result<Self, CryptoError> {
-        let mut child = [0u8; 32];
-        hkdf_expand_label(&self.secret, label, &mut child)?;
-        Ok(Self { secret: child })
+        if self.len == 48 {
+            let mut child = [0u8; 48];
+            hkdf_expand_label_sha384(self.as_bytes(), label, &mut child)?;
+            let out = Self::new_sha384(child);
+            child.zeroize();
+            Ok(out)
+        } else {
+            let mut child = [0u8; 32];
+            hkdf_expand_label(self.as_bytes(), label, &mut child)?;
+            let out = Self::new(child);
+            child.zeroize();
+            Ok(out)
+        }
     }
+}
+
+fn build_hkdf_label(label: &[u8], out_len: usize) -> Result<([u8; 64], usize), CryptoError> {
+    const PREFIX: &[u8] = b"tls13 ";
+    let full_label_len = PREFIX
+        .len()
+        .checked_add(label.len())
+        .ok_or(CryptoError::KeyDerivationFailed)?;
+    if full_label_len > 54 {
+        return Err(CryptoError::KeyDerivationFailed);
+    }
+    let out_len_u16 = u16::try_from(out_len).map_err(|_| CryptoError::KeyDerivationFailed)?;
+
+    let mut info = [0u8; 64];
+    let len_bytes = out_len_u16.to_be_bytes();
+    info[0] = len_bytes[0];
+    info[1] = len_bytes[1];
+    info[2] = full_label_len as u8;
+    info[3..3 + PREFIX.len()].copy_from_slice(PREFIX);
+    info[3 + PREFIX.len()..3 + full_label_len].copy_from_slice(label);
+    let info_len = 3 + full_label_len + 1;
+    info[info_len - 1] = 0;
+    Ok((info, info_len))
 }
 
 /// Computes TLS 1.3 `HKDF-Expand-Label(Secret, Label, "", out.len())` with SHA-256
@@ -245,34 +381,49 @@ impl TrafficSecret {
 /// Returns [`CryptoError::KeyDerivationFailed`] if the label exceeds 48 bytes or
 /// `out.len()` exceeds `u16::MAX` / HKDF output limits.
 pub fn hkdf_expand_label(secret: &[u8], label: &[u8], out: &mut [u8]) -> Result<(), CryptoError> {
-    const PREFIX: &[u8] = b"tls13 ";
-    let full_label_len = PREFIX
-        .len()
-        .checked_add(label.len())
-        .ok_or(CryptoError::KeyDerivationFailed)?;
-    if full_label_len > 54 {
-        return Err(CryptoError::KeyDerivationFailed);
-    }
-    let out_len_u16 = u16::try_from(out.len()).map_err(|_| CryptoError::KeyDerivationFailed)?;
-
-    // HkdfLabel layout:
-    //   2 bytes: length (u16 BE)
-    //   1 byte : label length
-    //   N bytes: "tls13 " || label
-    //   1 byte : context length (0)
-    let mut info = [0u8; 64];
-    let len_bytes = out_len_u16.to_be_bytes();
-    info[0] = len_bytes[0];
-    info[1] = len_bytes[1];
-    info[2] = full_label_len as u8;
-    info[3..3 + PREFIX.len()].copy_from_slice(PREFIX);
-    info[3 + PREFIX.len()..3 + full_label_len].copy_from_slice(label);
-    let info_len = 3 + full_label_len + 1;
-    info[info_len - 1] = 0;
-
+    let (info, info_len) = build_hkdf_label(label, out.len())?;
     let hk = Hkdf::<Sha256>::from_prk(secret).map_err(|_| CryptoError::KeyDerivationFailed)?;
     hk.expand(&info[..info_len], out)
         .map_err(|_| CryptoError::KeyDerivationFailed)
+}
+
+/// Computes TLS 1.3 `HKDF-Expand-Label(Secret, Label, "", out.len())` with SHA-384
+/// using stack storage only (RFC 8446 §7.1, RFC 9001 §5.1, `TLS_AES_256_GCM_SHA384`).
+///
+/// # Errors
+///
+/// Returns [`CryptoError::KeyDerivationFailed`] if the label exceeds 48 bytes or
+/// `out.len()` exceeds `u16::MAX` / HKDF output limits.
+pub fn hkdf_expand_label_sha384(
+    secret: &[u8],
+    label: &[u8],
+    out: &mut [u8],
+) -> Result<(), CryptoError> {
+    let (info, info_len) = build_hkdf_label(label, out.len())?;
+    let hk = Hkdf::<Sha384>::from_prk(secret).map_err(|_| CryptoError::KeyDerivationFailed)?;
+    hk.expand(&info[..info_len], out)
+        .map_err(|_| CryptoError::KeyDerivationFailed)
+}
+
+/// Deterministically derives a 16-byte RFC 9000 §10.3.2 Stateless Reset Token from a
+/// static server `secret` and Connection ID `cid` using HKDF-SHA256.
+#[must_use]
+pub fn derive_stateless_reset_token(secret: &[u8; 32], cid: &[u8]) -> [u8; 16] {
+    let hk = Hkdf::<Sha256>::new(Some(b"quic-stateless-reset-v1"), secret);
+    let mut token = [0u8; 16];
+    let _ = hk.expand(cid, &mut token);
+    token
+}
+
+/// Computes a keyed 16-byte authentication tag over `info` using HKDF-SHA256 (for Retry /
+/// `NEW_TOKEN` address validation tokens).
+#[must_use]
+pub fn compute_token_mac(secret: &[u8; 32], domain: &[u8], data: &[u8]) -> [u8; 16] {
+    let (prk, _) = Hkdf::<Sha256>::extract(Some(domain), secret);
+    let hk = Hkdf::<Sha256>::from_prk(&prk).unwrap_or_else(|_| Hkdf::<Sha256>::new(None, secret));
+    let mut tag = [0u8; 16];
+    let _ = hk.expand(data, &mut tag);
+    tag
 }
 
 /// Derives client and server Initial key sets for `version` and client Destination

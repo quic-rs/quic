@@ -333,3 +333,323 @@ fn h3_rejects_duplicate_critical_streams_and_truncated_frame_on_fin() {
         "truncated HTTP/3 frame terminated by FIN must fail with FrameError"
     );
 }
+
+#[test]
+fn h3_dynamic_qpack_trailers_rfc9218_priority_and_full_mtu_datagram() {
+    use quic_h3::{Priority, QpackDecodeOutcome, QpackDecoder, QpackEncoder};
+
+    // 1. Unit-verify blocked-stream decode -> unblock after encoder stream arrives.
+    let mut enc = QpackEncoder::new(4096);
+    let mut dec = QpackDecoder::new(4096);
+    let cap_inst = enc.configure_peer(4096, 16).expect("set capacity");
+    let custom_headers = vec![
+        Header::new(b":method", b"GET"),
+        Header::new(b":scheme", b"https"),
+        Header::new(b":authority", b"api.quic-rs.test"),
+        Header::new(b":path", b"/v1/dynamic-qpack-demo"),
+        Header::new(b"x-custom-trace", b"trace-9204-dynamic-table"),
+    ];
+    let (field_sec, enc_insts) = enc.encode_field_section_dynamic(0, &custom_headers);
+    assert!(
+        enc.insert_count() > 0,
+        "encoder must populate dynamic table"
+    );
+    assert!(!enc_insts.is_empty());
+
+    // Decoding BEFORE encoder stream instructions arrive returns Blocked!
+    assert!(matches!(
+        dec.try_decode_field_section(&field_sec).expect("blocked check"),
+        QpackDecodeOutcome::Blocked { required_insert_count } if required_insert_count > 0
+    ));
+
+    // Apply encoder stream instructions -> stream unblocks and decodes identically!
+    dec.decode_encoder_stream(&cap_inst).expect("cap");
+    dec.decode_encoder_stream(&enc_insts).expect("inserts");
+    match dec.try_decode_field_section(&field_sec).expect("unblocked") {
+        QpackDecodeOutcome::Decoded {
+            headers,
+            required_insert_count,
+        } => {
+            assert_eq!(headers, custom_headers);
+            assert!(required_insert_count > 0);
+            let ack = QpackDecoder::encode_section_ack(0);
+            enc.decode_decoder_stream(&ack).expect("section ack");
+            assert_eq!(enc.known_received_count(), required_insert_count);
+        }
+        QpackDecodeOutcome::Blocked { .. } => panic!("must unblock after encoder instructions"),
+    }
+
+    // 2. Full TLS 1.3 + QUIC + HTTP/3 end-to-end with dynamic QPACK, Trailers, Priority, and 1380B Datagram!
+    let (client_tls_cfg, server_tls_cfg) = build_test_tls_configs(&[b"h3"], None);
+    let c_cid = ConnectionId::try_from_slice(&[1, 2, 3, 4, 5, 6, 7, 9]).expect("c");
+    let s_cid = ConnectionId::try_from_slice(&[9, 8, 7, 6, 5, 4, 3, 9]).expect("s");
+    let c_cfg = ConnectionConfig::new(Role::Client, QuicVersion::V1, c_cid, s_cid)
+        .with_external_tls()
+        .with_high_throughput_profile();
+    let mut s_cfg = ConnectionConfig::new(Role::Server, QuicVersion::V1, s_cid, c_cid)
+        .with_external_tls()
+        .with_high_throughput_profile();
+    s_cfg
+        .local_transport_params
+        .original_destination_connection_id = Some(s_cid);
+
+    let mut c_tls = TlsSession::new_client(
+        &client_tls_cfg,
+        QuicVersion::V1,
+        ServerName::try_from("quic-rs.test").expect("sni"),
+        c_cfg.local_transport_params,
+    )
+    .expect("c_tls");
+    let mut s_tls = TlsSession::new_server(
+        &server_tls_cfg,
+        QuicVersion::V1,
+        s_cfg.local_transport_params,
+    )
+    .expect("s_tls");
+    let mut c_conn: Connection<4, 64> = Connection::new(c_cfg, s_cid, InstantNs::ZERO).expect("c");
+    let mut s_conn: Connection<4, 64> = Connection::new(s_cfg, s_cid, InstantNs::ZERO).expect("s");
+    c_tls.drive(&mut c_conn).expect("c init");
+    s_tls.drive(&mut s_conn).expect("s init");
+    let mut sim = SimHarness::new(c_conn, s_conn, 777);
+    for _ in 0..80 {
+        c_tls.drive(&mut sim.client).expect("c drive");
+        s_tls.drive(&mut sim.server).expect("s drive");
+        sim.run_until(sim.now() + DurationNs::from_millis(15));
+        if c_tls.is_complete() && s_tls.is_complete() {
+            break;
+        }
+    }
+
+    let dyn_settings = H3Settings {
+        qpack_max_table_capacity: 4096,
+        qpack_blocked_streams: 16,
+        ..H3Settings::default()
+    };
+    let mut c_h3 = H3Connection::new(dyn_settings);
+    let mut s_h3 = H3Connection::new(dyn_settings);
+    c_h3.ensure_initialized(&mut sim.client).expect("c h3 init");
+    s_h3.ensure_initialized(&mut sim.server).expect("s h3 init");
+
+    // Exchange SETTINGS first so both peers negotiate dynamic table capacity = 4096.
+    for _ in 0..20 {
+        c_h3.poll(&mut sim.client).expect("c poll");
+        s_h3.poll(&mut sim.server).expect("s poll");
+        sim.run_until(sim.now() + DurationNs::from_millis(10));
+        if c_h3.peer_settings().is_some() && s_h3.peer_settings().is_some() {
+            break;
+        }
+    }
+    assert_eq!(
+        c_h3.peer_settings()
+            .expect("s settings")
+            .qpack_max_table_capacity,
+        4096
+    );
+
+    let req_sid = c_h3
+        .send_request(&mut sim.client, &custom_headers, false)
+        .expect("send dynamic request");
+    c_h3.send_priority_update(&mut sim.client, req_sid, Priority::new(1, true))
+        .expect("send priority update");
+    c_h3.send_data(&mut sim.client, req_sid, b"streaming-body", false)
+        .expect("send data");
+    let trailers = vec![Header::new(b"x-checksum", b"sha256-ok")];
+    c_h3.send_trailers(&mut sim.client, req_sid, &trailers)
+        .expect("send trailers");
+
+    // Full-MTU 1380B HTTP/3 datagram (exceeds legacy 384B limit!).
+    let big_h3_dgram = vec![0x9c; 1380];
+    c_h3.send_datagram(&mut sim.client, req_sid, &big_h3_dgram)
+        .expect("send 1380B H3 datagram");
+
+    let mut saw_headers = None;
+    let mut saw_trailers = None;
+    let mut saw_priority = None;
+    let mut saw_big_dgram = None;
+
+    for _ in 0..80 {
+        c_h3.poll(&mut sim.client).expect("c poll");
+        s_h3.poll(&mut sim.server).expect("s poll");
+        while let Some(ev) = s_h3.poll_event() {
+            match ev {
+                H3Event::Headers { headers, .. } => saw_headers = Some(headers),
+                H3Event::Trailers { headers, .. } => saw_trailers = Some(headers),
+                H3Event::PriorityUpdate { priority, .. } => saw_priority = Some(priority),
+                H3Event::Datagram { payload, .. } => saw_big_dgram = Some(payload),
+                _ => {}
+            }
+        }
+        sim.run_until(sim.now() + DurationNs::from_millis(10));
+        if saw_trailers.is_some()
+            && saw_priority.is_some()
+            && saw_big_dgram.is_some()
+            && c_h3.qpack_encoder_known_received_count() > 0
+        {
+            break;
+        }
+    }
+
+    assert_eq!(saw_headers, Some(custom_headers));
+    assert_eq!(saw_trailers, Some(trailers));
+    assert_eq!(saw_priority, Some(Priority::new(1, true)));
+    assert_eq!(s_h3.stream_priority(req_sid), Priority::new(1, true));
+    assert_eq!(saw_big_dgram, Some(big_h3_dgram));
+    assert!(c_h3.qpack_encoder_insert_count() > 0);
+    assert!(s_h3.qpack_decoder_insert_count() > 0);
+    assert!(
+        c_h3.qpack_encoder_known_received_count() > 0,
+        "decoder stream SectionAcknowledgment must advance encoder Known Received Count"
+    );
+}
+
+#[cfg(feature = "http")]
+#[test]
+fn http_crate_request_response_and_trailer_conversions_roundtrip() {
+    use quic_h3::{
+        header_map_from_headers, headers_from_header_map, headers_from_http_request,
+        headers_from_http_response, http_request_from_headers, http_response_from_headers,
+    };
+
+    let req = http::Request::builder()
+        .method("POST")
+        .uri("https://example.org/upload?k=1")
+        .header("content-type", "application/octet-stream")
+        .header("x-test", "ok")
+        .body(())
+        .expect("build req");
+    let h3_req = headers_from_http_request(&req).expect("to h3");
+    let back_req = http_request_from_headers(&h3_req).expect("from h3");
+    assert_eq!(back_req.method(), "POST");
+    assert_eq!(back_req.uri(), "https://example.org/upload?k=1");
+    assert_eq!(back_req.headers().get("x-test").expect("x-test"), "ok");
+
+    let resp = http::Response::builder()
+        .status(201)
+        .header("server", "quic-rs")
+        .body(())
+        .expect("build resp");
+    let h3_resp = headers_from_http_response(&resp);
+    let back_resp = http_response_from_headers(&h3_resp).expect("from h3 resp");
+    assert_eq!(back_resp.status(), 201);
+    assert_eq!(
+        back_resp.headers().get("server").expect("server"),
+        "quic-rs"
+    );
+
+    let mut trailers_map = http::HeaderMap::new();
+    trailers_map.insert("x-digest", http::HeaderValue::from_static("abc123"));
+    let h3_tr = headers_from_header_map(&trailers_map);
+    let back_tr = header_map_from_headers(&h3_tr).expect("trailers map");
+    assert_eq!(back_tr.get("x-digest").expect("digest"), "abc123");
+}
+
+#[test]
+fn blocked_qpack_headers_preserve_strict_headers_before_data_and_fin_order() {
+    use quic_core::StreamDirection;
+    use quic_h3::QpackEncoder;
+
+    let (mut sim, _c_tls, _s_tls) = establish_tls_pair();
+    let dyn_settings = H3Settings {
+        qpack_max_table_capacity: 4096,
+        qpack_blocked_streams: 16,
+        ..H3Settings::default()
+    };
+    let mut c_h3 = H3Connection::new(dyn_settings);
+    let mut s_h3 = H3Connection::new(dyn_settings);
+    c_h3.ensure_initialized(&mut sim.client).expect("c h3 init");
+    s_h3.ensure_initialized(&mut sim.server).expect("s h3 init");
+
+    for _ in 0..25 {
+        c_h3.poll(&mut sim.client).expect("c poll");
+        s_h3.poll(&mut sim.server).expect("s poll");
+        sim.run_until(sim.now() + DurationNs::from_millis(10));
+        if c_h3.peer_settings().is_some() && s_h3.peer_settings().is_some() {
+            break;
+        }
+    }
+    assert!(s_h3.peer_settings().is_some());
+
+    // Manually encode a dynamic header block and write HEADERS + DATA(fin) to request stream
+    // BEFORE delivering the QPACK encoder stream insertion!
+    let mut manual_enc = QpackEncoder::new(4096);
+    let cap_inst = manual_enc.configure_peer(4096, 16).expect("cap");
+    let headers = vec![
+        Header::new(b":method", b"POST"),
+        Header::new(b":scheme", b"https"),
+        Header::new(b":authority", b"ordered.test"),
+        Header::new(b":path", b"/ordered"),
+        Header::new(b"x-blocked-order", b"must-arrive-first"),
+    ];
+    let (qpack_block, enc_insts) = manual_enc.encode_field_section_dynamic(0, &headers);
+
+    let req_sid = sim
+        .client
+        .open_stream(StreamDirection::Bidirectional)
+        .expect("open req stream");
+    let mut req_wire = Vec::new();
+    H3Frame::Headers(qpack_block)
+        .encode(&mut req_wire)
+        .expect("encode headers");
+    H3Frame::Data(b"body-after-blocked-headers".to_vec())
+        .encode(&mut req_wire)
+        .expect("encode data");
+    sim.client
+        .stream_write(req_sid, &req_wire, true)
+        .expect("write req stream");
+
+    // Pump only the request stream (no encoder stream writes yet) — server must stay blocked
+    // and MUST NOT emit H3Event::Data or H3Event::Finished before H3Event::Headers!
+    for _ in 0..10 {
+        sim.run_until(sim.now() + DurationNs::from_millis(10));
+        s_h3.poll(&mut sim.server).expect("server poll blocked");
+    }
+    while let Some(ev) = s_h3.poll_event() {
+        assert!(
+            !matches!(
+                ev,
+                H3Event::Data { .. } | H3Event::Finished(_) | H3Event::Headers { .. }
+            ),
+            "must not emit Data/Finished/Headers while blocked, got: {ev:?}"
+        );
+    }
+
+    // Now deliver the QPACK encoder instructions on the already-opened client QPACK encoder stream
+    // (uni seq 1 = stream 6).
+    let enc_sid = quic_core::StreamId::new(Role::Client, StreamDirection::Unidirectional, 1)
+        .expect("qpack enc sid");
+    let mut full_enc = Vec::new();
+    full_enc.extend_from_slice(&cap_inst);
+    full_enc.extend_from_slice(&enc_insts);
+    sim.client
+        .stream_write(enc_sid, &full_enc, false)
+        .expect("write qpack encoder insts");
+
+    let mut events = Vec::new();
+    for _ in 0..15 {
+        sim.run_until(sim.now() + DurationNs::from_millis(10));
+        s_h3.poll(&mut sim.server).expect("server poll unblock");
+        while let Some(ev) = s_h3.poll_event() {
+            if matches!(
+                ev,
+                H3Event::Headers { .. } | H3Event::Data { .. } | H3Event::Finished(_)
+            ) {
+                events.push(ev);
+            }
+        }
+    }
+
+    assert!(
+        events.len() >= 2,
+        "expected Headers then Data events, got {events:?}"
+    );
+    assert!(
+        matches!(&events[0], H3Event::Headers { headers: h, fin: false, .. } if h == &headers),
+        "first event must be decoded Headers, got {:?}",
+        events[0]
+    );
+    assert!(
+        matches!(&events[1], H3Event::Data { data, fin: true, .. } if data == b"body-after-blocked-headers"),
+        "second event must be Data(fin=true), got {:?}",
+        events[1]
+    );
+}

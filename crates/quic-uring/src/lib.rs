@@ -1,7 +1,7 @@
 //! Completion-first, thread-per-core zero-copy UDP data plane for `quic-rs`.
 //!
 //! Features:
-//! - **Linux `io_uring` zero-copy registered buffers**: pins a [`SlabPool`](quic_buf::SlabPool)
+//! - **Linux `io_uring` zero-copy registered buffers**: pins a [`SlabPool`]
 //!   and registers every slab slot with `IORING_REGISTER_BUFFERS`, mapping `BufId::slot_index()`
 //!   1-to-1 to kernel fixed buffers for `IORING_OP_SENDMSG` / `IORING_OP_RECVMSG`.
 //! - **`SO_TXTIME` (`SCM_TXTIME`) pacing & `UDP_GSO` / `UDP_GRO`**: stamps Earliest Departure
@@ -15,30 +15,39 @@
 
 mod driver;
 pub mod ebpf;
+pub mod endpoint;
 mod fallback;
 #[cfg(windows)]
 mod iocp;
 mod udp_opts;
 #[cfg(target_os = "linux")]
 mod uring;
+#[cfg(target_os = "linux")]
+mod uring_slots;
+mod waker;
 
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 
-use quic_buf::{BufId, InstantNs, PoolError, RxDatagram};
+use quic_buf::{BufId, EcnCodepoint, InstantNs, PoolError, RxDatagram, SlabPool};
 
 pub use driver::{CompletionDriver, CoreWorker, ThreadPerCoreConfig};
+pub use endpoint::{
+    ConnHandle, ConnectionProfile, Endpoint, EndpointConfig, EndpointError, EndpointEvent,
+    TimerWheel,
+};
 pub use fallback::PollUdpDriver;
 #[cfg(windows)]
 pub use iocp::IocpDriver;
 #[cfg(target_os = "linux")]
 pub use uring::UringDriver;
+pub use waker::IoWaker;
 
 /// Active I/O backend selected at runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IoBackendKind {
-    /// Native Linux `io_uring` with registered [`SlabPool`](quic_buf::SlabPool) buffers.
+    /// Native Linux `io_uring` with registered [`SlabPool`] buffers.
     LinuxIoUring,
     /// Native Windows IOCP overlapped UDP backend (`CreateIoCompletionPort` / `WSARecvFrom` / `WSASendMsg`).
     WindowsIocp,
@@ -63,6 +72,8 @@ pub struct SocketCapabilities {
     pub ecn_metadata: bool,
     /// Whether `SO_REUSEPORT` was enabled for thread-per-core sharding.
     pub reuseport: bool,
+    /// Whether the Linux kernel supports `IORING_OP_RECVMSG_MULTISHOT`.
+    pub recvmsg_multishot: bool,
 }
 
 /// Configuration for binding a completion-first UDP driver.
@@ -106,7 +117,7 @@ impl IoConfig {
 /// Inbound datagram delivered by a completion driver alongside its source UDP address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReceivedPacket {
-    /// Completion-first [`RxDatagram`] referencing a slot inside the driver's [`SlabPool`](quic_buf::SlabPool).
+    /// Completion-first [`RxDatagram`] referencing a slot inside the driver's [`SlabPool`].
     pub datagram: RxDatagram,
     /// Remote UDP socket address that sent this datagram.
     pub peer: SocketAddr,
@@ -132,7 +143,7 @@ pub enum IoCompletion {
 pub enum IoError {
     /// Operating system I/O or syscall error.
     Os(io::Error),
-    /// Underlying [`SlabPool`](quic_buf::SlabPool) error (exhaustion or stale handle).
+    /// Underlying [`SlabPool`] error (exhaustion or stale handle).
     Pool(PoolError),
     /// Submission queue is temporarily full; caller should harvest completions and retry.
     SubmissionQueueFull,
@@ -165,6 +176,106 @@ impl From<PoolError> for IoError {
     }
 }
 
+/// Splits a `UDP_GRO` coalesced receive buffer into individual [`IoCompletion::Rx`] datagrams.
+///
+/// The first segment reuses `buf` in place (zero copy); any trailing segments (`segment_size`
+/// bytes each, with a possibly smaller final segment) are copied into freshly allocated
+/// [`SlabPool`] slots so upper layers receive normal per-datagram completions in wire order.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal zero-copy GRO completion splitter"
+)]
+pub fn split_gro_payload<const SLOTS: usize, const SLOT_SIZE: usize>(
+    pool: &SlabPool<SLOTS, SLOT_SIZE>,
+    buf: BufId,
+    total_len: usize,
+    segment_size: Option<u16>,
+    peer: SocketAddr,
+    rx_time: InstantNs,
+    ecn: EcnCodepoint,
+    out: &mut Vec<IoCompletion>,
+) -> usize {
+    let clamped_total = total_len.min(SLOT_SIZE);
+    let seg = usize::from(segment_size.unwrap_or(0));
+    if seg == 0 || clamped_total <= seg {
+        if pool.set_slot_range(buf, 0, clamped_total).is_ok() {
+            out.push(IoCompletion::Rx(ReceivedPacket {
+                datagram: RxDatagram {
+                    buf,
+                    len: clamped_total as u16,
+                    path_id: 0,
+                    rx_time,
+                    ecn,
+                },
+                peer,
+            }));
+            return 1;
+        }
+        let _ = pool.release(buf);
+        return 0;
+    }
+
+    if pool.set_slot_range(buf, 0, clamped_total).is_err() {
+        let _ = pool.release(buf);
+        return 0;
+    }
+
+    let mut trailing: Vec<IoCompletion> = Vec::new();
+    let mut offset = seg;
+    while offset < clamped_total {
+        let end = (offset + seg).min(clamped_total);
+        let seg_len = end - offset;
+        let Ok(tail_buf) = pool.alloc() else {
+            break;
+        };
+        let copy_ok = (|| {
+            let src = pool.view(buf).ok()?;
+            let mut dst = pool.view_mut(tail_buf).ok()?;
+            dst.extend_tail(seg_len)
+                .ok()?
+                .copy_from_slice(&src[offset..end]);
+            Some(())
+        })()
+        .is_some();
+        if copy_ok {
+            trailing.push(IoCompletion::Rx(ReceivedPacket {
+                datagram: RxDatagram {
+                    buf: tail_buf,
+                    len: seg_len as u16,
+                    path_id: 0,
+                    rx_time,
+                    ecn,
+                },
+                peer,
+            }));
+        } else {
+            let _ = pool.release(tail_buf);
+            break;
+        }
+        offset = end;
+    }
+
+    let mut emitted = 0usize;
+    if pool.set_slot_range(buf, 0, seg).is_ok() {
+        out.push(IoCompletion::Rx(ReceivedPacket {
+            datagram: RxDatagram {
+                buf,
+                len: seg as u16,
+                path_id: 0,
+                rx_time,
+                ecn,
+            },
+            peer,
+        }));
+        emitted += 1;
+    } else {
+        let _ = pool.release(buf);
+    }
+    emitted += trailing.len();
+    out.extend(trailing);
+    emitted
+}
+
 /// Returns current monotonic timestamp in nanoseconds (`CLOCK_MONOTONIC` on Linux, matching
 /// `SO_TXTIME` clock domain).
 #[must_use]
@@ -187,4 +298,62 @@ pub fn monotonic_now_ns() -> InstantNs {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
     InstantNs::from_nanos(elapsed.as_nanos().min(u128::from(u64::MAX)) as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    use quic_buf::{EcnCodepoint, InstantNs, SlabPool};
+
+    use super::*;
+
+    #[test]
+    fn split_gro_payload_splits_coalesced_segments_preserving_order_and_zero_copy_head() {
+        let pool: SlabPool<16, 4096> = SlabPool::new();
+        let buf = pool.alloc().expect("alloc");
+        {
+            let mut view = pool.view_mut(buf).expect("view");
+            let slice = view.extend_tail(3000).expect("extend");
+            slice[0..1200].fill(0x11);
+            slice[1200..2400].fill(0x22);
+            slice[2400..3000].fill(0x33);
+        }
+
+        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433);
+        let mut out = Vec::new();
+        let count = split_gro_payload(
+            &pool,
+            buf,
+            3000,
+            Some(1200),
+            peer,
+            InstantNs::from_nanos(42),
+            EcnCodepoint::Ect0,
+            &mut out,
+        );
+        assert_eq!(count, 3);
+        assert_eq!(out.len(), 3);
+
+        let expected = [(1200usize, 0x11u8), (1200, 0x22), (600, 0x33)];
+        for (i, (exp_len, marker)) in expected.into_iter().enumerate() {
+            match &out[i] {
+                IoCompletion::Rx(pkt) => {
+                    assert_eq!(usize::from(pkt.datagram.len), exp_len);
+                    assert_eq!(pkt.datagram.ecn, EcnCodepoint::Ect0);
+                    if i == 0 {
+                        assert_eq!(pkt.datagram.buf, buf, "first segment must reuse head slot");
+                    }
+                    {
+                        let slice = pool.view(pkt.datagram.buf).expect("view seg");
+                        assert_eq!(slice.len(), exp_len);
+                        assert!(slice.iter().all(|&b| b == marker));
+                    }
+                    pool.release(pkt.datagram.buf).expect("release");
+                }
+                IoCompletion::TxComplete { .. } => panic!("expected Rx completion"),
+            }
+        }
+        assert_eq!(pool.allocated_count(), 0);
+    }
 }

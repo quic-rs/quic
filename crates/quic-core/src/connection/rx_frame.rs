@@ -5,8 +5,7 @@ use quic_buf::{DurationNs, InstantNs};
 
 use crate::connection::config::ReceivedDatagram;
 use crate::connection::{
-    Connection, ConnectionEvent, CryptoLevel, MAX_DATAGRAM_PAYLOAD, MAX_INLINE_PAYLOAD,
-    StreamDelivery, TlsMode,
+    Connection, ConnectionEvent, CryptoLevel, MAX_INLINE_PAYLOAD, StreamDelivery, TlsMode,
 };
 use crate::error::CoreError;
 use crate::frame::Frame;
@@ -131,10 +130,13 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                 };
                 self.rx_data_highest = self.rx_data_highest.saturating_add(delta_highest);
             }
-            Frame::NewToken(_) => {
+            Frame::NewToken(token) => {
                 // RFC 9000 §19.7: clients MUST NOT send NEW_TOKEN frames.
-                if matches!(self.config.role, Role::Server) {
+                if matches!(self.config.role, Role::Server) || token.is_empty() {
                     return Err(CoreError::InvalidFrame);
+                }
+                if self.new_token_buf.set(token).is_ok() {
+                    self.push_discrete_event(ConnectionEvent::NewTokenReceived)?;
                 }
             }
             Frame::MaxData(max) => {
@@ -324,7 +326,7 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                 })?;
             }
             Frame::Datagram { data } => {
-                let max_allowed = self.config.max_datagram_payload.min(MAX_DATAGRAM_PAYLOAD);
+                let max_allowed = self.config.effective_max_datagram_payload();
                 if data.len() > max_allowed {
                     return Err(CoreError::BufferTooShort);
                 }
@@ -342,14 +344,8 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                         })?;
                     }
                     StreamDelivery::PullBuffer => {
-                        let mut payload = [0u8; MAX_DATAGRAM_PAYLOAD];
-                        payload[..data.len()].copy_from_slice(data);
                         self.rx_datagrams
-                            .push(ReceivedDatagram {
-                                path_id,
-                                data: payload,
-                                len: data.len(),
-                            })
+                            .push(ReceivedDatagram::from_slice(path_id, data))
                             .map_err(|_| CoreError::EventQueueFull)?;
                         self.pending_datagram_readable = true;
                     }
@@ -397,10 +393,67 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                 let _ = self.state.enter_draining(now.saturating_add(rto));
                 self.pending_closed = Some(error_code);
             }
-            Frame::NewConnectionId { .. }
-            | Frame::RetireConnectionId(_)
-            | Frame::PathStatusBackup { .. }
-            | Frame::PathStatusAvailable { .. } => {}
+            Frame::NewConnectionId {
+                sequence,
+                retire_prior_to,
+                cid,
+                reset_token,
+            } => {
+                let limit = self
+                    .config
+                    .local_transport_params
+                    .active_connection_id_limit;
+                let rotated = self.cid_mgr.on_new_connection_id(
+                    sequence.into_inner(),
+                    retire_prior_to.into_inner(),
+                    cid,
+                    reset_token,
+                    limit,
+                    &mut self.config.remote_cid,
+                )?;
+                if let Some(new_seq) = rotated {
+                    self.metrics.cid_rotations = self.metrics.cid_rotations.saturating_add(1);
+                    self.record_qlog(crate::qlog::QlogEvent::CidRotated { sequence: new_seq });
+                }
+            }
+            Frame::RetireConnectionId(sequence) => {
+                if let Some(retired_cid) = self
+                    .cid_mgr
+                    .on_retire_connection_id(sequence.into_inner())?
+                {
+                    self.push_discrete_event(ConnectionEvent::LocalCidRetired {
+                        sequence: sequence.into_inner(),
+                        cid: retired_cid,
+                    })?;
+                }
+            }
+            Frame::ImmediateAck => {
+                self.ack_freq.on_immediate_ack_frame();
+                if let Some(sp) = self.app_space_mut(path_id) {
+                    sp.rx_acks.ack_needed = true;
+                }
+            }
+            Frame::AckFrequency {
+                sequence_number,
+                ack_eliciting_threshold,
+                request_max_ack_delay_us,
+                reordering_threshold,
+            } => {
+                let updated = self.ack_freq.on_ack_frequency_frame(
+                    sequence_number.into_inner(),
+                    ack_eliciting_threshold.into_inner(),
+                    request_max_ack_delay_us.into_inner(),
+                    reordering_threshold.into_inner(),
+                    self.config.local_transport_params.min_ack_delay_us,
+                )?;
+                if updated {
+                    self.record_qlog(crate::qlog::QlogEvent::AckFrequencyUpdated {
+                        ack_eliciting_threshold: ack_eliciting_threshold.into_inner(),
+                        max_ack_delay_us: request_max_ack_delay_us.into_inner(),
+                    });
+                }
+            }
+            Frame::PathStatusBackup { .. } | Frame::PathStatusAvailable { .. } => {}
         }
         Ok(())
     }

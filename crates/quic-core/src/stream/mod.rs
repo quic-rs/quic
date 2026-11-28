@@ -4,12 +4,14 @@
 //! arbitrarily large streams to transfer reliably across bounded memory as bytes are
 //! acknowledged (TX) and consumed (RX).
 
+mod app;
 mod ranges;
 mod recv;
 mod send;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use app::{AppRecvBuf, AppSendBuf};
 pub use ranges::ByteRange;
 pub use recv::RecvStreamBuf;
 pub use send::SendStreamBuf;
@@ -190,8 +192,8 @@ pub(crate) struct QuicStream {
     pub(crate) id: StreamId,
     pub(crate) send_state: SendStreamState,
     pub(crate) recv_state: RecvStreamState,
-    pub(crate) send: SendStreamBuf<STREAM_BUF_CAP, MAX_STREAM_RANGES>,
-    pub(crate) recv: RecvStreamBuf<STREAM_BUF_CAP, MAX_STREAM_RANGES>,
+    pub(crate) send: AppSendBuf,
+    pub(crate) recv: AppRecvBuf,
     pub(crate) local_max_data: u64,
     pub(crate) peer_max_data: u64,
     pub(crate) max_stream_data_pending: bool,
@@ -203,13 +205,18 @@ pub(crate) struct QuicStream {
 }
 
 impl QuicStream {
-    pub(crate) const fn new(id: StreamId, local_max_data: u64, peer_max_data: u64) -> Self {
+    pub(crate) fn new(
+        id: StreamId,
+        local_max_data: u64,
+        peer_max_data: u64,
+        buf_cap: usize,
+    ) -> Self {
         Self {
             id,
             send_state: SendStreamState::Ready,
             recv_state: RecvStreamState::Recv { highest_offset: 0 },
-            send: SendStreamBuf::new(),
-            recv: RecvStreamBuf::new(),
+            send: AppSendBuf::with_capacity(buf_cap),
+            recv: AppRecvBuf::with_capacity(buf_cap),
             local_max_data,
             peer_max_data,
             max_stream_data_pending: false,
@@ -268,11 +275,9 @@ impl QuicStream {
         if self.recv.final_size().is_some() {
             return;
         }
-        let target = self
-            .recv
-            .read_offset()
-            .saturating_add(STREAM_BUF_CAP as u64);
-        let threshold = (STREAM_BUF_CAP as u64) / 2;
+        let cap = self.recv.capacity() as u64;
+        let target = self.recv.read_offset().saturating_add(cap);
+        let threshold = (cap / 2).max(1);
         if target.saturating_sub(self.local_max_data) >= threshold {
             self.local_max_data = target;
             self.max_stream_data_pending = true;

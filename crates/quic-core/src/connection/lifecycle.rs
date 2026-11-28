@@ -9,7 +9,7 @@ use crate::connection::{Connection, CryptoLevel, TlsMode};
 use crate::error::CoreError;
 use crate::multipath::{PathContext, PathId};
 use crate::recovery::PacketNumberSpace;
-use crate::state::{ConnectionState, Role, SendStreamState};
+use crate::state::{ConnectionState, Role};
 use crate::transport_params::TransportParameters;
 
 impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MAX_INFLIGHT> {
@@ -23,6 +23,36 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
         params: TransportParameters,
     ) -> Result<(), CoreError> {
         params.validate()?;
+        if matches!(self.config.role, Role::Client)
+            && self.retry_source_cid.is_some()
+            && params.retry_source_connection_id != self.retry_source_cid
+        {
+            return Err(CoreError::InvalidTransportParameter);
+        }
+        if let Some(token) = params.stateless_reset_token {
+            self.cid_mgr.set_initial_peer_reset_token(Some(token));
+        }
+        let local_mtu_cap = self
+            .config
+            .local_transport_params
+            .max_udp_payload_size
+            .max(self.config.max_datagram_size as u64)
+            .min(1500);
+        let peer_max_mtu = params.max_udp_payload_size.min(local_mtu_cap) as u16;
+        self.pmtud.set_max_mtu(peer_max_mtu);
+        self.ack_freq.peer_min_ack_delay_us = params.min_ack_delay_us;
+        if self.config.enable_ack_frequency
+            && self
+                .config
+                .local_transport_params
+                .min_ack_delay_us
+                .is_some()
+            && let Some(peer_min_us) = params.min_ack_delay_us
+            && self.ack_freq.local_seq == 0
+            && self.ack_freq.pending_tx.is_none()
+        {
+            let _ = self.request_ack_frequency(4, peer_min_us.max(2_000), 1);
+        }
         self.peer_max_data = self.peer_max_data.max(params.initial_max_data);
         self.peer_max_stream_data_bidi_local = self
             .peer_max_stream_data_bidi_local
@@ -156,6 +186,7 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
         self.state.confirm_handshake()?;
         self.discard_packet_space(PacketNumberSpace::Initial);
         self.discard_packet_space(PacketNumberSpace::Handshake);
+        self.zero_rtt_keys = None;
         if matches!(self.config.role, Role::Server) {
             self.handshake_done_pending = true;
             self.handshake_done_acked = false;
@@ -207,6 +238,10 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
         }
         self.app_tx_secret = Some(next_secret);
         self.tx_key_phase = !self.tx_key_phase;
+        self.metrics.key_updates = self.metrics.key_updates.saturating_add(1);
+        self.record_qlog(crate::qlog::QlogEvent::KeyUpdated {
+            key_phase: self.tx_key_phase,
+        });
         self.pending_key_phase = Some(self.tx_key_phase);
         Ok(())
     }
@@ -265,20 +300,8 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                 len,
                 fin,
             } => {
-                if let Some(idx) = self.find_stream_index(stream_id)
-                    && let Some(st) = self.streams[idx].as_mut()
-                {
-                    if acked {
-                        st.send.on_ack(offset, usize::from(len), fin);
-                        if st.send.is_all_acked()
-                            && matches!(st.send_state, SendStreamState::DataSent { .. })
-                        {
-                            let _ = st.send_state.on_all_data_acked();
-                        }
-                    } else {
-                        st.send.on_loss(offset, usize::from(len), fin);
-                    }
-                }
+                self.streams
+                    .resolve_stream_frame(stream_id, offset, len, fin, acked);
                 if acked {
                     self.reclaim_closed_streams();
                 }
@@ -374,6 +397,31 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
             } => {
                 if !acked {
                     let _ = self.path_abandons.push((path_id, error_code));
+                }
+            }
+            SentFrameTag::NewConnectionId(seq) => {
+                if !acked {
+                    self.cid_mgr.requeue_new_cid(seq);
+                }
+            }
+            SentFrameTag::RetireConnectionId(seq) => {
+                if !acked {
+                    self.cid_mgr.requeue_retire_cid(seq);
+                }
+            }
+            SentFrameTag::NewToken => {
+                if !acked && !self.new_token_buf.is_empty() {
+                    self.new_token_pending_tx = true;
+                }
+            }
+            SentFrameTag::AckFrequency => {
+                if !acked && self.ack_freq.pending_tx.is_none() {
+                    self.ack_freq.pending_tx = self.ack_freq.last_tx;
+                }
+            }
+            SentFrameTag::ImmediateAck => {
+                if !acked {
+                    self.ack_freq.pending_immediate_ack = true;
                 }
             }
         }

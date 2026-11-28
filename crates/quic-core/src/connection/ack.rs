@@ -118,7 +118,17 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
         let mut summaries: [Option<PathAckSummary>; MAX_PATHS] = [None; MAX_PATHS];
         let mut summary_count = 0usize;
 
+        let inflight_probe = self.pmtud.inflight_probe_pn();
+        let mut probe_resolved: Option<(u64, u16, bool)> = None;
+        let mut non_probe_losses: [(u64, u16); 64] = [(0, 0); 64];
+        let mut non_probe_loss_count = 0usize;
+        let mut acked_pkts = 0u64;
+        let mut lost_pkts = 0u64;
+        let mut saw_any_ack = false;
+
         let paths = &mut self.paths;
+        let streams = &mut self.streams;
+        let mut reclaim_streams = false;
         let Some(sp) = self.app_spaces[sp_idx].as_mut() else {
             return;
         };
@@ -126,21 +136,53 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
         let outcome = sp
             .sent
             .on_ack_received_with(ack, now, &rtt_snapshot, |pkt, is_acked| {
+                let is_probe = inflight_probe == Some(pkt.packet_number);
+                if is_probe {
+                    probe_resolved = Some((pkt.packet_number, pkt.sent_bytes as u16, is_acked));
+                }
+                if is_acked {
+                    acked_pkts += 1;
+                    saw_any_ack = true;
+                } else if !is_probe {
+                    lost_pkts += 1;
+                    if non_probe_loss_count < non_probe_losses.len() {
+                        non_probe_losses[non_probe_loss_count] =
+                            (pkt.packet_number, pkt.sent_bytes as u16);
+                        non_probe_loss_count += 1;
+                    }
+                }
                 if let Some(p) = paths.get_mut(pkt.path_id) {
                     p.bytes_in_flight = p.bytes_in_flight.saturating_sub(u64::from(pkt.sent_bytes));
-                    if !is_acked {
+                    if !is_acked && !is_probe {
                         p.stats.lost_packets += 1;
                     }
                 }
                 if let Some(rec) = sp.frames.take(pkt.packet_number) {
-                    rec.for_each(|tag| {
-                        if resolved_tag_count < resolved_tags.len() {
-                            resolved_tags[resolved_tag_count] = (tag, is_acked);
-                            resolved_tag_count += 1;
+                    rec.for_each(|tag| match tag {
+                        SentFrameTag::Stream {
+                            stream_id,
+                            offset,
+                            len,
+                            fin,
+                        } => {
+                            streams.resolve_stream_frame(stream_id, offset, len, fin, is_acked);
+                            if is_acked {
+                                reclaim_streams = true;
+                            }
+                        }
+                        other => {
+                            if resolved_tag_count < resolved_tags.len() {
+                                resolved_tags[resolved_tag_count] = (other, is_acked);
+                                resolved_tag_count += 1;
+                            }
                         }
                     });
                 }
-                record_path_summary(&mut summaries, &mut summary_count, pkt, is_acked);
+                // RFC 9000 §14.4 / RFC 8899 §3: loss of a PMTU probe packet MUST NOT trigger a
+                // congestion control reaction.
+                if is_acked || !is_probe {
+                    record_path_summary(&mut summaries, &mut summary_count, pkt, is_acked);
+                }
             });
 
         let ecn_ce_delta = if let Some(ecn) = ack.ecn {
@@ -150,6 +192,47 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
         } else {
             0
         };
+
+        if reclaim_streams {
+            self.reclaim_closed_streams();
+        }
+
+        self.metrics.packets_acked = self.metrics.packets_acked.saturating_add(acked_pkts);
+        self.metrics.packets_lost = self.metrics.packets_lost.saturating_add(lost_pkts);
+        if let Some((pn, sent_bytes, is_acked)) = probe_resolved {
+            let mtu_change = if is_acked {
+                self.pmtud.on_packet_acked(pn, now)
+            } else {
+                self.pmtud.on_packet_lost(pn, sent_bytes, now)
+            };
+            if let Some(new_mtu) = mtu_change {
+                self.metrics.current_mtu = new_mtu;
+                self.config.max_datagram_size =
+                    self.config.max_datagram_size.max(usize::from(new_mtu));
+                self.record_qlog(crate::qlog::QlogEvent::PmtudUpdated {
+                    time: now,
+                    mtu: new_mtu,
+                });
+            }
+        } else if saw_any_ack {
+            let _ = self.pmtud.on_packet_acked(u64::MAX, now);
+        }
+        for &(pn, sent_bytes) in &non_probe_losses[..non_probe_loss_count] {
+            self.record_qlog(crate::qlog::QlogEvent::PacketLost {
+                time: now,
+                space: PacketNumberSpace::ApplicationData,
+                path_id: ack_path,
+                pn,
+            });
+            if let Some(new_mtu) = self.pmtud.on_packet_lost(pn, sent_bytes, now) {
+                self.metrics.current_mtu = new_mtu;
+                self.config.max_datagram_size = usize::from(new_mtu);
+                self.record_qlog(crate::qlog::QlogEvent::PmtudUpdated {
+                    time: now,
+                    mtu: new_mtu,
+                });
+            }
+        }
 
         for &(tag, is_acked) in &resolved_tags[..resolved_tag_count] {
             self.on_sent_frame_resolved(tag, is_acked);
@@ -216,6 +299,11 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                 if ecn_ce_delta > 0 && summary.acked_bytes > 0 {
                     p.stats.ecn_ce_events = p.stats.ecn_ce_events.saturating_add(ecn_ce_delta);
                     p.cc.on_ecn_ce(now, ecn_ce_delta, bif);
+                }
+                if summary.path_id == PathId::PRIMARY {
+                    self.metrics.smoothed_rtt_ns = p.rtt.smoothed_rtt().as_nanos();
+                    self.metrics.cwnd_bytes = p.cc.cwnd();
+                    self.metrics.pacing_rate_bps = p.cc.pacing_rate_bps();
                 }
             }
         }

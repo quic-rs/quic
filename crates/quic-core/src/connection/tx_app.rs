@@ -17,11 +17,12 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
         pool: &SlabPool<SLOTS, SLOT_SIZE>,
         now: InstantNs,
     ) -> Result<Option<TxDatagram>, CoreError> {
+        let header_overhead = 1 + self.config.remote_cid.len() + 4 + 16;
         let max_payload = self
             .config
             .max_datagram_size
             .min(SLOT_SIZE)
-            .saturating_sub(64)
+            .saturating_sub(header_overhead)
             .min(MAX_PACKET_PLAINTEXT);
         let mut payload = [0u8; MAX_PACKET_PLAINTEXT];
 
@@ -104,8 +105,13 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
         let mut w = BufWriter::new(&mut payload[..max_payload]);
         let mut ack_eliciting = false;
 
-        // 4. Encode pending ACK (Path 0) and PATH_ACK (Path > 0) frames.
-        self.encode_pending_app_acks(&mut w)?;
+        // 4. Encode pending ACK (Path 0) and PATH_ACK (Path > 0) frames (honoring ACK_FREQUENCY).
+        let pure_ack_ready = self.ack_freq.should_send_pure_ack(now);
+        let mut encoded_ack = false;
+        if pure_ack_ready {
+            self.encode_pending_app_acks(&mut w)?;
+            encoded_ack = w.written() > 0;
+        }
 
         // 5. Reliable connection/stream control frames.
         if !tracker_full && self.handshake_done_pending {
@@ -248,6 +254,80 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
             }
         }
 
+        if !tracker_full
+            && !tags.has_primary()
+            && let Some((seq, retire_prior_to, cid, reset_token)) =
+                self.cid_mgr.take_pending_new_cid()
+        {
+            if w.remaining() >= 48 {
+                Frame::NewConnectionId {
+                    sequence: VarInt::try_from_u64(seq)?,
+                    retire_prior_to: VarInt::try_from_u64(retire_prior_to)?,
+                    cid,
+                    reset_token,
+                }
+                .encode(&mut w)?;
+                tags.push(SentFrameTag::NewConnectionId(seq));
+                ack_eliciting = true;
+            } else {
+                self.cid_mgr.requeue_new_cid(seq);
+            }
+        }
+
+        if !tracker_full
+            && !tags.has_primary()
+            && let Some(seq) = self.cid_mgr.take_pending_retire_cid()
+        {
+            if w.remaining() >= 12 {
+                Frame::RetireConnectionId(VarInt::try_from_u64(seq)?).encode(&mut w)?;
+                tags.push(SentFrameTag::RetireConnectionId(seq));
+                ack_eliciting = true;
+            } else {
+                self.cid_mgr.requeue_retire_cid(seq);
+            }
+        }
+
+        if !tracker_full
+            && !tags.has_primary()
+            && self.new_token_pending_tx
+            && !self.new_token_buf.is_empty()
+            && w.remaining() >= self.new_token_buf.as_slice().len() + 8
+        {
+            Frame::NewToken(self.new_token_buf.as_slice()).encode(&mut w)?;
+            self.new_token_pending_tx = false;
+            tags.push(SentFrameTag::NewToken);
+            ack_eliciting = true;
+        }
+
+        if !tracker_full
+            && !tags.has_primary()
+            && let Some((seq, threshold, max_delay_us, reordering)) = self.ack_freq.pending_tx
+            && w.remaining() >= 36
+        {
+            Frame::AckFrequency {
+                sequence_number: VarInt::try_from_u64(seq)?,
+                ack_eliciting_threshold: VarInt::try_from_u64(threshold)?,
+                request_max_ack_delay_us: VarInt::try_from_u64(max_delay_us)?,
+                reordering_threshold: VarInt::try_from_u64(reordering)?,
+            }
+            .encode(&mut w)?;
+            self.ack_freq.last_tx = Some((seq, threshold, max_delay_us, reordering));
+            self.ack_freq.pending_tx = None;
+            tags.push(SentFrameTag::AckFrequency);
+            ack_eliciting = true;
+        }
+
+        if !tracker_full
+            && !tags.has_primary()
+            && self.ack_freq.pending_immediate_ack
+            && w.remaining() >= 2
+        {
+            Frame::ImmediateAck.encode(&mut w)?;
+            self.ack_freq.pending_immediate_ack = false;
+            tags.push(SentFrameTag::ImmediateAck);
+            ack_eliciting = true;
+        }
+
         // 6. 1-RTT CRYPTO frames (e.g., TLS 1.3 NewSessionTicket).
         if !tracker_full
             && !tags.has_primary()
@@ -276,77 +356,91 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
             }
         }
 
-        // 7. Application STREAM and DATAGRAM payloads (requires cwnd-open validated path).
+        // 7. Application STREAM (with multi-frame coalescing) and DATAGRAM payloads
+        //    (requires cwnd-open validated path).
         if !tracker_full && let Some(open_path) = selected_path {
             if pto_path.is_none() {
                 target_path = open_path;
             }
-            let conn_budget = self.peer_max_data.saturating_sub(self.tx_data_sent);
             let mut sent_stream = false;
+            let max_extra_streams = self
+                .app_space(target_path)
+                .map_or(0, |sp| sp.frames.available_extra_stream_slots());
 
-            if !tags.has_primary() {
-                for slot in &mut self.streams {
-                    let Some(st) = slot else {
-                        continue;
-                    };
-                    if w.remaining() <= 24 {
+            if tags.can_push_stream(max_extra_streams) {
+                let mut chunk = [0u8; MAX_PACKET_PLAINTEXT];
+                loop {
+                    if !tags.can_push_stream(max_extra_streams) || w.remaining() <= 24 {
                         break;
                     }
-                    let prev_send_offset = st.send.send_offset();
-                    let effective_limit = st
-                        .peer_max_data
-                        .min(prev_send_offset.saturating_add(conn_budget));
-                    if !st.send.has_pending(effective_limit) {
-                        if st.send.has_pending(u64::MAX) && w.remaining() >= 20 {
-                            if st.peer_max_data <= prev_send_offset && !st.stream_data_blocked_sent
-                            {
-                                Frame::StreamDataBlocked {
-                                    stream_id: st.id,
-                                    max_stream_data: VarInt::try_from_u64(st.peer_max_data)?,
-                                }
-                                .encode(&mut w)?;
-                                st.stream_data_blocked_sent = true;
-                                tags.push(SentFrameTag::StreamDataBlocked);
-                                ack_eliciting = true;
-                            } else if conn_budget == 0 && !self.data_blocked_sent {
-                                Frame::DataBlocked(VarInt::try_from_u64(self.peer_max_data)?)
+                    let mut progress = false;
+                    for slot in &mut self.streams {
+                        if !tags.can_push_stream(max_extra_streams) || w.remaining() <= 24 {
+                            break;
+                        }
+                        let Some(st) = slot else {
+                            continue;
+                        };
+                        let conn_budget = self.peer_max_data.saturating_sub(self.tx_data_sent);
+                        let prev_send_offset = st.send.send_offset();
+                        let effective_limit = st
+                            .peer_max_data
+                            .min(prev_send_offset.saturating_add(conn_budget));
+                        if !st.send.has_pending(effective_limit) {
+                            if st.send.has_pending(u64::MAX) && w.remaining() >= 20 {
+                                if st.peer_max_data <= prev_send_offset
+                                    && !st.stream_data_blocked_sent
+                                {
+                                    Frame::StreamDataBlocked {
+                                        stream_id: st.id,
+                                        max_stream_data: VarInt::try_from_u64(st.peer_max_data)?,
+                                    }
                                     .encode(&mut w)?;
-                                self.data_blocked_sent = true;
-                                tags.push(SentFrameTag::DataBlocked);
-                                ack_eliciting = true;
+                                    st.stream_data_blocked_sent = true;
+                                    tags.push(SentFrameTag::StreamDataBlocked);
+                                    ack_eliciting = true;
+                                } else if conn_budget == 0 && !self.data_blocked_sent {
+                                    Frame::DataBlocked(VarInt::try_from_u64(self.peer_max_data)?)
+                                        .encode(&mut w)?;
+                                    self.data_blocked_sent = true;
+                                    tags.push(SentFrameTag::DataBlocked);
+                                    ack_eliciting = true;
+                                }
                             }
+                            continue;
                         }
-                        continue;
+                        let max_chunk = w.remaining().saturating_sub(20).min(MAX_PACKET_PLAINTEXT);
+                        if let Some((offset, len, fin)) =
+                            st.send.next_chunk(max_chunk, effective_limit, &mut chunk)
+                        {
+                            let new_fresh = st.send.send_offset().saturating_sub(prev_send_offset);
+                            self.tx_data_sent = self.tx_data_sent.saturating_add(new_fresh);
+                            Frame::Stream {
+                                stream_id: st.id,
+                                offset,
+                                fin,
+                                data: &chunk[..len],
+                            }
+                            .encode(&mut w)?;
+                            tags.push(SentFrameTag::Stream {
+                                stream_id: st.id,
+                                offset,
+                                len: len as u16,
+                                fin,
+                            });
+                            ack_eliciting = true;
+                            sent_stream = true;
+                            progress = true;
+                        }
                     }
-                    let max_chunk = w.remaining().saturating_sub(24).min(1024);
-                    let mut chunk = [0u8; 1024];
-                    if let Some((offset, len, fin)) =
-                        st.send.next_chunk(max_chunk, effective_limit, &mut chunk)
-                    {
-                        let new_fresh = st.send.send_offset().saturating_sub(prev_send_offset);
-                        self.tx_data_sent = self.tx_data_sent.saturating_add(new_fresh);
-                        Frame::Stream {
-                            stream_id: st.id,
-                            offset,
-                            fin,
-                            data: &chunk[..len],
-                        }
-                        .encode(&mut w)?;
-                        tags.push(SentFrameTag::Stream {
-                            stream_id: st.id,
-                            offset,
-                            len: len as u16,
-                            fin,
-                        });
-                        ack_eliciting = true;
-                        sent_stream = true;
+                    if !progress {
                         break;
                     }
                 }
             }
 
             if !sent_stream && let Some(dg) = self.datagram_queue.pop() {
-                if w.remaining() >= dg.len + 12 {
+                if w.remaining() >= dg.len() + 4 {
                     if tags.is_empty()
                         && let Some(hint) = dg.path_hint
                         && self
@@ -358,7 +452,7 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                         target_path = hint;
                     }
                     Frame::Datagram {
-                        data: &dg.data[..dg.len],
+                        data: dg.as_slice(),
                     }
                     .encode(&mut w)?;
                     ack_eliciting = true;
@@ -377,6 +471,51 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                 ack_eliciting = true;
             }
             sp.pto_probe = false;
+        }
+
+        // Piggyback any pending ACKs when we are already sending an ack-eliciting packet.
+        if !encoded_ack && w.written() > 0 {
+            self.encode_pending_app_acks(&mut w)?;
+        }
+
+        // 9. RFC 8899 DPLPMTUD probe packet when idle and cwnd/slot permits.
+        if w.written() == 0
+            && !tracker_full
+            && self.state.is_established()
+            && let Some(probe_size) = self.pmtud.poll_probe(now)
+        {
+            let probe_usize = usize::from(probe_size);
+            if probe_usize <= SLOT_SIZE && probe_usize <= MAX_PACKET_PLAINTEXT + 48 {
+                let (probe_pn, probe_largest_acked) = self
+                    .app_space(target_path)
+                    .map_or((0, None), |sp| (sp.next_pn, sp.sent.largest_acked()));
+                let pn_len = crate::packet::encoded_pn_len(probe_pn, probe_largest_acked);
+                let target_plain = probe_usize
+                    .saturating_sub(1 + self.config.remote_cid.len() + pn_len + 16)
+                    .min(MAX_PACKET_PLAINTEXT);
+                if target_plain >= 2 {
+                    let mut pw = BufWriter::new(&mut payload[..target_plain]);
+                    Frame::Ping.encode(&mut pw)?;
+                    let pad = pw.remaining();
+                    if pad > 0 {
+                        Frame::Padding(pad).encode(&mut pw)?;
+                    }
+                    let plen = pw.written();
+                    let tx = self.emit_packet(
+                        pool,
+                        PacketNumberSpace::ApplicationData,
+                        target_path,
+                        now,
+                        &payload[..plen],
+                        true,
+                        SentPacketFrames::new(probe_pn),
+                    )?;
+                    self.pmtud.on_probe_sent(probe_pn, tx.len, now);
+                    self.metrics.pmtud_probes_sent =
+                        self.metrics.pmtud_probes_sent.saturating_add(1);
+                    return Ok(Some(tx));
+                }
+            }
         }
 
         let len = w.written();

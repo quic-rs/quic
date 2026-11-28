@@ -59,6 +59,10 @@ pub const FRAME_CONNECTION_CLOSE_TRANSPORT: u64 = 0x1c;
 pub const FRAME_CONNECTION_CLOSE_APP: u64 = 0x1d;
 /// HANDSHAKE_DONE frame type.
 pub const FRAME_HANDSHAKE_DONE: u64 = 0x1e;
+/// IMMEDIATE_ACK frame type (`draft-ietf-quic-ack-frequency`).
+pub const FRAME_IMMEDIATE_ACK: u64 = 0x1f;
+/// ACK_FREQUENCY frame type (`draft-ietf-quic-ack-frequency`).
+pub const FRAME_ACK_FREQUENCY: u64 = 0xaf;
 /// RFC 9221 DATAGRAM frame (without explicit length).
 pub const FRAME_DATAGRAM: u64 = 0x30;
 /// RFC 9221 DATAGRAM frame (with explicit length).
@@ -252,6 +256,19 @@ pub enum Frame<'a> {
     },
     /// HANDSHAKE_DONE (`0x1e`) server confirmation frame.
     HandshakeDone,
+    /// `draft-ietf-quic-ack-frequency` `IMMEDIATE_ACK` (`0x1f`) frame.
+    ImmediateAck,
+    /// `draft-ietf-quic-ack-frequency` `ACK_FREQUENCY` (`0xaf`) frame.
+    AckFrequency {
+        /// Monotonically increasing sequence number for ignoring reordered updates.
+        sequence_number: VarInt,
+        /// Maximum number of ACK-eliciting packets received before sending an ACK.
+        ack_eliciting_threshold: VarInt,
+        /// Requested maximum ACK delay in microseconds.
+        request_max_ack_delay_us: VarInt,
+        /// Out-of-order packet number gap triggering an immediate ACK (`0` disables).
+        reordering_threshold: VarInt,
+    },
     /// RFC 9221 unreliable DATAGRAM (`0x30` / `0x31`) frame.
     Datagram {
         /// Borrowed datagram payload.

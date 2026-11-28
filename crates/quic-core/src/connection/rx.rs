@@ -3,9 +3,10 @@
 use core::mem;
 
 use quic_buf::{RxDatagram, SlabPool};
+use quic_crypto::derive_initial_keys;
 
 use crate::cc::BbrV3;
-use crate::connection::Connection;
+use crate::connection::{Connection, ConnectionEvent};
 use crate::error::CoreError;
 use crate::frame::Frame;
 use crate::multipath::{PathContext, PathId, PathState};
@@ -13,6 +14,8 @@ use crate::packet::{
     LongHeader, LongPacketType, OpenedPacket, PacketHeader, decrypt_short_packet_in_place_for_path,
     open_packet_in_place, parse_header_prefix, unprotect_short_header,
 };
+use crate::packet_special::{parse_and_verify_retry_packet, parse_version_negotiation};
+use crate::qlog::QlogEvent;
 use crate::recovery::PacketNumberSpace;
 use crate::state::{ConnectionState, Role};
 use crate::varint::BufReader;
@@ -50,6 +53,26 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
         let datagram_len = usize::from(rx.len).min(buf.len());
         let datagram = &mut buf[..datagram_len];
 
+        // RFC 9000 §17.2.1: Version Negotiation packet (long header with version == 0).
+        if datagram_len >= 5 && (datagram[0] & 0x80) != 0 && datagram[1..5] == [0, 0, 0, 0] {
+            if matches!(self.config.role, Role::Client) && !self.received_valid_packet {
+                let vn = parse_version_negotiation(datagram)?;
+                if vn.dcid == self.config.local_cid
+                    && vn.scid == self.config.remote_cid
+                    && let Some(selected) = vn.select_supported()
+                    && selected != self.config.version
+                {
+                    self.config.version = selected;
+                    let init_pair = derive_initial_keys(selected, self.original_dcid.as_slice())?;
+                    self.initial_tx = init_pair.client;
+                    self.initial_rx = init_pair.server;
+                    self.crypto_streams.requeue_unacked_for_pto(0);
+                    self.push_discrete_event(ConnectionEvent::VersionNegotiated(selected))?;
+                }
+            }
+            return Ok(());
+        }
+
         let mut offset = 0usize;
         let mut processed_any = false;
 
@@ -65,25 +88,50 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                 }
             };
 
-            let (space, is_short, server_initial_scid) = match prefix {
+            let (space, is_short, is_zero_rtt, server_initial_scid) = match prefix {
                 PacketHeader::Long(LongHeader {
                     packet_type: LongPacketType::Initial,
                     scid,
                     ..
-                }) => (PacketNumberSpace::Initial, false, Some(scid)),
+                }) => (PacketNumberSpace::Initial, false, false, Some(scid)),
                 PacketHeader::Long(LongHeader {
                     packet_type: LongPacketType::Handshake,
                     ..
-                }) => (PacketNumberSpace::Handshake, false, None),
-                PacketHeader::Short(_) => (PacketNumberSpace::ApplicationData, true, None),
+                }) => (PacketNumberSpace::Handshake, false, false, None),
+                PacketHeader::Short(_) => (PacketNumberSpace::ApplicationData, true, false, None),
                 PacketHeader::Long(LongHeader {
                     packet_type: LongPacketType::ZeroRtt,
                     ..
-                }) => (PacketNumberSpace::ApplicationData, false, None),
+                }) => (PacketNumberSpace::ApplicationData, false, true, None),
                 PacketHeader::Long(LongHeader {
                     packet_type: LongPacketType::Retry,
                     ..
-                }) => return Ok(()),
+                }) => {
+                    if matches!(self.config.role, Role::Client)
+                        && !self.received_retry
+                        && !self.received_valid_packet
+                    {
+                        let retry = parse_and_verify_retry_packet(packet_buf, self.original_dcid)?;
+                        if retry.dcid == self.config.local_cid && !retry.token.is_empty() {
+                            if retry.token.len() > crate::packet_special::MAX_RETRY_TOKEN_LEN {
+                                return Err(CoreError::BufferTooShort);
+                            }
+                            self.config.initial_token[..retry.token.len()]
+                                .copy_from_slice(retry.token);
+                            self.config.initial_token_len = retry.token.len() as u8;
+                            self.config.remote_cid = retry.scid;
+                            self.retry_source_cid = Some(retry.scid);
+                            let init_pair =
+                                derive_initial_keys(self.config.version, retry.scid.as_slice())?;
+                            self.initial_tx = init_pair.client;
+                            self.initial_rx = init_pair.server;
+                            self.crypto_streams.requeue_unacked_for_pto(0);
+                            self.received_retry = true;
+                            self.push_discrete_event(ConnectionEvent::RetryReceived)?;
+                        }
+                    }
+                    return Ok(());
+                }
             };
 
             let largest_rx = match space {
@@ -114,20 +162,28 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                 (PacketNumberSpace::ApplicationData, true) => {
                     self.open_1rtt_in_place(packet_buf, path_id, largest_rx)
                 }
-                (PacketNumberSpace::ApplicationData, false) => match self.app_rx.as_ref() {
-                    Some(keys) => open_packet_in_place(
-                        packet_buf,
-                        self.config.local_cid.len(),
-                        largest_rx,
-                        keys,
-                    ),
-                    None => Err(CoreError::KeysUnavailable),
-                },
+                (PacketNumberSpace::ApplicationData, false) => {
+                    if !matches!(self.config.role, Role::Server) {
+                        Err(CoreError::InvalidHeader)
+                    } else if let Some(keys) = self.zero_rtt_keys.as_ref() {
+                        open_packet_in_place(
+                            packet_buf,
+                            self.config.local_cid.len(),
+                            largest_rx,
+                            keys,
+                        )
+                    } else {
+                        Err(CoreError::KeysUnavailable)
+                    }
+                }
             };
 
             let opened = match opened_res {
                 Ok(o) => o,
                 Err(e) => {
+                    if is_short && self.handle_possible_stateless_reset(packet_buf, rx.rx_time) {
+                        return Ok(());
+                    }
                     if processed_any {
                         // RFC 9000 §12.2: ignore undecryptable trailing coalesced packets
                         // (e.g., Handshake coalesced with Initial before keys are installed).
@@ -136,6 +192,23 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                     return Err(e);
                 }
             };
+            self.received_valid_packet = true;
+            self.metrics.packets_received = self.metrics.packets_received.saturating_add(1);
+            self.metrics.bytes_received = self
+                .metrics
+                .bytes_received
+                .saturating_add(opened.packet_len as u64);
+            if is_zero_rtt {
+                self.metrics.zero_rtt_packets_received =
+                    self.metrics.zero_rtt_packets_received.saturating_add(1);
+            }
+            self.record_qlog(QlogEvent::PacketReceived {
+                time: rx.rx_time,
+                space,
+                path_id,
+                pn: opened.packet_number,
+                bytes: opened.packet_len as u16,
+            });
 
             // RFC 9000 §7.2: client switches DCID to the server's chosen SCID from first Initial.
             if matches!(self.config.role, Role::Client)
@@ -188,6 +261,21 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                 let mut ack_eliciting = false;
                 while !r.is_empty() {
                     let frame = Frame::decode(&mut r)?;
+                    if is_zero_rtt
+                        && matches!(
+                            frame,
+                            Frame::Ack(_)
+                                | Frame::PathAck { .. }
+                                | Frame::Crypto { .. }
+                                | Frame::HandshakeDone
+                                | Frame::NewToken(_)
+                                | Frame::PathChallenge(_)
+                                | Frame::PathResponse(_)
+                                | Frame::RetireConnectionId(_)
+                        )
+                    {
+                        return Err(CoreError::InvalidFrame);
+                    }
                     if frame.is_ack_eliciting() {
                         ack_eliciting = true;
                     }
@@ -203,9 +291,23 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                         );
                     }
                     PacketNumberSpace::ApplicationData => {
+                        let (had_prev, prev_largest) =
+                            self.app_space(path_id).map_or((false, 0), |sp| {
+                                (sp.rx_acks.has_received(), sp.rx_acks.largest_received())
+                            });
                         if let Some(sp) = self.app_space_mut(path_id) {
                             sp.rx_acks
                                 .record(opened.packet_number, ack_eliciting, rx.ecn);
+                        }
+                        if ack_eliciting {
+                            let confirmed = self.state.is_established();
+                            self.ack_freq.on_ack_eliciting_rx(
+                                opened.packet_number,
+                                prev_largest,
+                                had_prev,
+                                rx.rx_time,
+                                confirmed,
+                            );
                         }
                     }
                 }

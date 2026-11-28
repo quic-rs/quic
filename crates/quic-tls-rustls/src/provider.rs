@@ -21,6 +21,9 @@ struct QuicCryptoAlg {
 static QUIC_AES_128_GCM: QuicCryptoAlg = QuicCryptoAlg {
     suite: CipherSuite::Aes128GcmSha256,
 };
+static QUIC_AES_256_GCM: QuicCryptoAlg = QuicCryptoAlg {
+    suite: CipherSuite::Aes256GcmSha384,
+};
 static QUIC_CHACHA20_POLY1305: QuicCryptoAlg = QuicCryptoAlg {
     suite: CipherSuite::ChaCha20Poly1305Sha256,
 };
@@ -161,6 +164,11 @@ impl RustlsQuicAlg for QuicCryptoAlg {
                 k.copy_from_slice(&key.as_ref()[..16]);
                 PacketKey::new_aes_128_gcm(k, iv_arr)
             }
+            CipherSuite::Aes256GcmSha384 => {
+                let mut k = [0u8; 32];
+                k.copy_from_slice(&key.as_ref()[..32]);
+                PacketKey::new_aes_256_gcm(k, iv_arr)
+            }
             CipherSuite::ChaCha20Poly1305Sha256 => {
                 let mut k = [0u8; 32];
                 k.copy_from_slice(&key.as_ref()[..32]);
@@ -177,6 +185,11 @@ impl RustlsQuicAlg for QuicCryptoAlg {
                 k.copy_from_slice(&key.as_ref()[..16]);
                 HeaderProtectionKey::new_aes_128(k)
             }
+            CipherSuite::Aes256GcmSha384 => {
+                let mut k = [0u8; 32];
+                k.copy_from_slice(&key.as_ref()[..32]);
+                HeaderProtectionKey::new_aes_256(k)
+            }
             CipherSuite::ChaCha20Poly1305Sha256 => {
                 let mut k = [0u8; 32];
                 k.copy_from_slice(&key.as_ref()[..32]);
@@ -189,7 +202,7 @@ impl RustlsQuicAlg for QuicCryptoAlg {
     fn aead_key_len(&self) -> usize {
         match self.suite {
             CipherSuite::Aes128GcmSha256 => 16,
-            CipherSuite::ChaCha20Poly1305Sha256 => 32,
+            CipherSuite::Aes256GcmSha384 | CipherSuite::ChaCha20Poly1305Sha256 => 32,
         }
     }
 }
@@ -198,11 +211,12 @@ fn quic_enabled_suites() -> &'static [SupportedCipherSuite] {
     static SUITES: OnceLock<&'static [SupportedCipherSuite]> = OnceLock::new();
     SUITES.get_or_init(|| {
         let base = rustls_pure::provider();
-        let mut out = Vec::with_capacity(2);
+        let mut out = Vec::with_capacity(3);
         for cs in base.cipher_suites {
             let SupportedCipherSuite::Tls13(tls13) = cs;
             let quic_alg: Option<&'static dyn RustlsQuicAlg> = match tls13.common.suite {
                 RustlsCipherSuite::TLS13_AES_128_GCM_SHA256 => Some(&QUIC_AES_128_GCM),
+                RustlsCipherSuite::TLS13_AES_256_GCM_SHA384 => Some(&QUIC_AES_256_GCM),
                 RustlsCipherSuite::TLS13_CHACHA20_POLY1305_SHA256 => Some(&QUIC_CHACHA20_POLY1305),
                 _ => None,
             };
@@ -239,6 +253,7 @@ pub fn pure_rust_quic_provider() -> CryptoProvider {
 pub fn pure_rust_quic_provider_for_suite(suite: CipherSuite) -> CryptoProvider {
     let target = match suite {
         CipherSuite::Aes128GcmSha256 => RustlsCipherSuite::TLS13_AES_128_GCM_SHA256,
+        CipherSuite::Aes256GcmSha384 => RustlsCipherSuite::TLS13_AES_256_GCM_SHA384,
         CipherSuite::ChaCha20Poly1305Sha256 => RustlsCipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
     };
     let mut provider = pure_rust_quic_provider();

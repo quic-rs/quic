@@ -434,6 +434,11 @@ fn quic_rs_client_interops_with_quinn_server_chacha20() {
     run_quic_rs_client_with_quinn_server(CipherSuite::ChaCha20Poly1305Sha256);
 }
 
+#[test]
+fn quic_rs_client_interops_with_quinn_server_aes256() {
+    run_quic_rs_client_with_quinn_server(CipherSuite::Aes256GcmSha384);
+}
+
 fn run_quinn_client_with_quic_rs_server(suite: CipherSuite) {
     let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
     let mut server_drv: CompletionDriver<64, 1500> =
@@ -712,4 +717,9 @@ fn quinn_client_interops_with_quic_rs_server() {
 #[test]
 fn quinn_client_interops_with_quic_rs_server_chacha20() {
     run_quinn_client_with_quic_rs_server(CipherSuite::ChaCha20Poly1305Sha256);
+}
+
+#[test]
+fn quinn_client_interops_with_quic_rs_server_aes256() {
+    run_quinn_client_with_quic_rs_server(CipherSuite::Aes256GcmSha384);
 }

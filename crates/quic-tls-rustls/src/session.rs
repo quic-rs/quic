@@ -12,7 +12,6 @@ use rustls::quic::{
     Version as RustlsQuicVersion,
 };
 use rustls::{CipherSuite as RustlsCipherSuite, ClientConfig, KeyLog, ServerConfig};
-use zeroize::Zeroizing;
 
 /// Errors returned while driving a pure-Rust TLS 1.3 QUIC handshake.
 #[derive(Debug)]
@@ -71,10 +70,11 @@ pub enum HandshakeStatus {
 /// when Handshake and 1-RTT key schedules are derived.
 #[derive(Default)]
 struct CapturedSecrets {
-    client_hs: Option<Zeroizing<[u8; 32]>>,
-    server_hs: Option<Zeroizing<[u8; 32]>>,
-    client_app: Option<Zeroizing<[u8; 32]>>,
-    server_app: Option<Zeroizing<[u8; 32]>>,
+    client_early: Option<TrafficSecret>,
+    client_hs: Option<TrafficSecret>,
+    server_hs: Option<TrafficSecret>,
+    client_app: Option<TrafficSecret>,
+    server_app: Option<TrafficSecret>,
 }
 
 struct SecretCapture {
@@ -96,32 +96,38 @@ impl SecretCapture {
         }
     }
 
+    fn take_early(&self) -> Option<TrafficSecret> {
+        let mut g = self.inner.lock().expect("secret capture lock poisoned");
+        g.client_early.take()
+    }
+
     fn take_handshake(&self) -> Option<(TrafficSecret, TrafficSecret)> {
         let mut g = self.inner.lock().expect("secret capture lock poisoned");
         let c = g.client_hs.take()?;
         let s = g.server_hs.take()?;
-        Some((TrafficSecret::new(*c), TrafficSecret::new(*s)))
+        Some((c, s))
     }
 
     fn take_application(&self) -> Option<(TrafficSecret, TrafficSecret)> {
         let mut g = self.inner.lock().expect("secret capture lock poisoned");
         let c = g.client_app.take()?;
         let s = g.server_app.take()?;
-        Some((TrafficSecret::new(*c), TrafficSecret::new(*s)))
+        Some((c, s))
     }
 }
 
 impl KeyLog for SecretCapture {
     fn log(&self, label: &str, _client_random: &[u8], secret: &[u8]) {
-        let Ok(arr): Result<[u8; 32], _> = secret.try_into() else {
+        let Ok(ts) = TrafficSecret::from_slice(secret) else {
             return;
         };
         let mut g = self.inner.lock().expect("secret capture lock poisoned");
         match label {
-            "CLIENT_HANDSHAKE_TRAFFIC_SECRET" => g.client_hs = Some(Zeroizing::new(arr)),
-            "SERVER_HANDSHAKE_TRAFFIC_SECRET" => g.server_hs = Some(Zeroizing::new(arr)),
-            "CLIENT_TRAFFIC_SECRET_0" => g.client_app = Some(Zeroizing::new(arr)),
-            "SERVER_TRAFFIC_SECRET_0" => g.server_app = Some(Zeroizing::new(arr)),
+            "CLIENT_EARLY_TRAFFIC_SECRET" => g.client_early = Some(ts),
+            "CLIENT_HANDSHAKE_TRAFFIC_SECRET" => g.client_hs = Some(ts),
+            "SERVER_HANDSHAKE_TRAFFIC_SECRET" => g.server_hs = Some(ts),
+            "CLIENT_TRAFFIC_SECRET_0" => g.client_app = Some(ts),
+            "SERVER_TRAFFIC_SECRET_0" => g.server_app = Some(ts),
             _ => {}
         }
     }
@@ -129,7 +135,8 @@ impl KeyLog for SecretCapture {
     fn will_log(&self, label: &str) -> bool {
         matches!(
             label,
-            "CLIENT_HANDSHAKE_TRAFFIC_SECRET"
+            "CLIENT_EARLY_TRAFFIC_SECRET"
+                | "CLIENT_HANDSHAKE_TRAFFIC_SECRET"
                 | "SERVER_HANDSHAKE_TRAFFIC_SECRET"
                 | "CLIENT_TRAFFIC_SECRET_0"
                 | "SERVER_TRAFFIC_SECRET_0"
@@ -145,6 +152,9 @@ pub struct TlsSession {
     secrets: Arc<SecretCapture>,
     write_level: CryptoLevel,
     pending_tx: [VecDeque<u8>; 3],
+    preferred_early_suite: CipherSuite,
+    early_keys_installed: bool,
+    early_rejection_handled: bool,
     hs_keys_installed: bool,
     app_keys_installed: bool,
     peer_params_applied: bool,
@@ -191,6 +201,13 @@ impl TlsSession {
         )
         .map_err(|error| TlsError::Rustls { error, alert: None })?;
 
+        let preferred_early_suite = config
+            .crypto_provider()
+            .cipher_suites
+            .iter()
+            .find_map(|cs| map_rustls_suite(cs.suite()))
+            .unwrap_or(CipherSuite::Aes128GcmSha256);
+
         let mut session = Self {
             role: Role::Client,
             version,
@@ -198,6 +215,9 @@ impl TlsSession {
             secrets,
             write_level: CryptoLevel::Initial,
             pending_tx: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
+            preferred_early_suite,
+            early_keys_installed: false,
+            early_rejection_handled: false,
             hs_keys_installed: false,
             app_keys_installed: false,
             peer_params_applied: false,
@@ -238,6 +258,9 @@ impl TlsSession {
             secrets,
             write_level: CryptoLevel::Initial,
             pending_tx: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
+            preferred_early_suite: CipherSuite::Aes128GcmSha256,
+            early_keys_installed: false,
+            early_rejection_handled: false,
             hs_keys_installed: false,
             app_keys_installed: false,
             peer_params_applied: false,
@@ -260,6 +283,7 @@ impl TlsSession {
         &mut self,
         conn: &mut Connection<MAX_PATHS, MAX_INFLIGHT>,
     ) -> Result<HandshakeStatus, TlsError> {
+        self.maybe_install_early_keys(conn)?;
         self.flush_pending_to_conn(conn)?;
 
         let mut scratch = [0u8; 512];
@@ -277,6 +301,7 @@ impl TlsSession {
                     let alert = self.tls.alert().map(u8::from);
                     return Err(TlsError::Rustls { error, alert });
                 }
+                self.maybe_install_early_keys(conn)?;
                 self.drain_tls_write_queue(Some(conn))?;
                 self.flush_pending_to_conn(conn)?;
             }
@@ -284,8 +309,18 @@ impl TlsSession {
 
         // Also apply peer transport parameters as soon as rustls exposes them.
         self.maybe_apply_peer_params(conn)?;
+        self.maybe_install_early_keys(conn)?;
 
         if !self.tls.is_handshaking() && self.app_keys_installed {
+            if matches!(self.role, Role::Client)
+                && self.early_keys_installed
+                && !self.early_rejection_handled
+            {
+                self.early_rejection_handled = true;
+                if !self.is_early_data_accepted() {
+                    conn.set_zero_rtt_rejected();
+                }
+            }
             if matches!(self.role, Role::Server) && !self.confirmed {
                 conn.confirm_handshake()?;
                 self.confirmed = true;
@@ -294,6 +329,45 @@ impl TlsSession {
         }
 
         Ok(HandshakeStatus::InProgress)
+    }
+
+    /// Returns `true` if 0-RTT early data was attempted (client) or keys were installed (server).
+    #[must_use]
+    pub const fn zero_rtt_enabled(&self) -> bool {
+        self.early_keys_installed
+    }
+
+    /// Returns `true` if the peer accepted 0-RTT early data during the TLS 1.3 handshake.
+    #[must_use]
+    pub fn is_early_data_accepted(&self) -> bool {
+        match &self.tls {
+            QuicTlsConnection::Client(c) => c.is_early_data_accepted(),
+            QuicTlsConnection::Server(_) => self.early_keys_installed,
+        }
+    }
+
+    fn maybe_install_early_keys<const MAX_PATHS: usize, const MAX_INFLIGHT: usize>(
+        &mut self,
+        conn: &mut Connection<MAX_PATHS, MAX_INFLIGHT>,
+    ) -> Result<(), TlsError> {
+        if self.early_keys_installed {
+            return Ok(());
+        }
+        if let Some(early_secret) = self.secrets.take_early() {
+            let suite = self.negotiated_suite().unwrap_or_else(|| {
+                if early_secret.len() == 48 {
+                    CipherSuite::Aes256GcmSha384
+                } else {
+                    self.preferred_early_suite
+                }
+            });
+            let keys = early_secret
+                .derive_key_set(self.version, suite)
+                .map_err(CoreError::from)?;
+            conn.install_zero_rtt_keys(keys)?;
+            self.early_keys_installed = true;
+        }
+        Ok(())
     }
 
     /// Returns the negotiated ALPN protocol bytes (e.g., `b"h3"`), once available.
@@ -306,13 +380,7 @@ impl TlsSession {
     #[must_use]
     pub fn negotiated_suite(&self) -> Option<CipherSuite> {
         let cs = self.tls.negotiated_cipher_suite()?;
-        match cs.suite() {
-            RustlsCipherSuite::TLS13_AES_128_GCM_SHA256 => Some(CipherSuite::Aes128GcmSha256),
-            RustlsCipherSuite::TLS13_CHACHA20_POLY1305_SHA256 => {
-                Some(CipherSuite::ChaCha20Poly1305Sha256)
-            }
-            _ => None,
-        }
+        map_rustls_suite(cs.suite())
     }
 
     /// Returns `true` if TLS handshaking has completed.
@@ -424,6 +492,17 @@ impl TlsSession {
             self.peer_params_applied = true;
         }
         Ok(())
+    }
+}
+
+fn map_rustls_suite(suite: RustlsCipherSuite) -> Option<CipherSuite> {
+    match suite {
+        RustlsCipherSuite::TLS13_AES_128_GCM_SHA256 => Some(CipherSuite::Aes128GcmSha256),
+        RustlsCipherSuite::TLS13_AES_256_GCM_SHA384 => Some(CipherSuite::Aes256GcmSha384),
+        RustlsCipherSuite::TLS13_CHACHA20_POLY1305_SHA256 => {
+            Some(CipherSuite::ChaCha20Poly1305Sha256)
+        }
+        _ => None,
     }
 }
 

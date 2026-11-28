@@ -147,6 +147,10 @@ impl<const CAP: usize, const MAX_RANGES: usize> RecvStreamBuf<CAP, MAX_RANGES> {
 
     /// Records a peer `RESET_STREAM` `final_size` so `highest_offset` and `final_size` stay
     /// consistent for duplicate `RESET_STREAM` frames and connection flow-control accounting.
+    #[cfg_attr(
+        feature = "alloc",
+        allow(dead_code, reason = "used by AppRecvBuf in zero-alloc no_std builds")
+    )]
     pub(crate) fn on_reset(&mut self, final_size: u64) {
         self.final_size = Some(final_size);
         if final_size > self.highest_offset {

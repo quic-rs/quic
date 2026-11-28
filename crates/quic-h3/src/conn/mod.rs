@@ -12,6 +12,7 @@ use crate::frame::{
     H3Frame, H3Settings, STREAM_TYPE_CONTROL, STREAM_TYPE_QPACK_DECODER, STREAM_TYPE_QPACK_ENCODER,
     encode_h3_datagram,
 };
+use crate::priority::Priority;
 use crate::qpack::{QpackDecoder, QpackEncoder};
 
 /// An HTTP/3 header field name/value pair.
@@ -48,6 +49,22 @@ pub enum H3Event {
         headers: Vec<Header>,
         /// Whether the peer closed the stream with `FIN`.
         fin: bool,
+    },
+    /// Decoded trailing `HEADERS` frame (HTTP Trailers) on `stream_id` (RFC 9114 §4.1).
+    Trailers {
+        /// Request/response bidirectional stream ID.
+        stream_id: StreamId,
+        /// Decoded trailing HTTP header fields.
+        headers: Vec<Header>,
+        /// Whether the peer closed the stream with `FIN`.
+        fin: bool,
+    },
+    /// Received an RFC 9218 `PRIORITY_UPDATE` frame on the peer's control stream.
+    PriorityUpdate {
+        /// Target request stream ID.
+        stream_id: StreamId,
+        /// Updated RFC 9218 priority parameters.
+        priority: Priority,
     },
     /// Decoded `DATA` frame payload on `stream_id`.
     Data {
@@ -106,6 +123,8 @@ enum BidiStreamKind {
 struct StreamBuffer {
     rx: Vec<u8>,
     fin_received: bool,
+    headers_received: bool,
+    blocked_headers: VecDeque<(Vec<u8>, bool)>,
     tx: VecDeque<u8>,
     tx_fin: bool,
 }
@@ -128,6 +147,7 @@ pub struct H3Connection {
     uni_roles: BTreeMap<StreamId, UniStreamRole>,
     bidi_kinds: BTreeMap<StreamId, BidiStreamKind>,
     streams: BTreeMap<StreamId, StreamBuffer>,
+    stream_priorities: BTreeMap<StreamId, Priority>,
     events: VecDeque<H3Event>,
 }
 
@@ -150,8 +170,36 @@ impl H3Connection {
             uni_roles: BTreeMap::new(),
             bidi_kinds: BTreeMap::new(),
             streams: BTreeMap::new(),
+            stream_priorities: BTreeMap::new(),
             events: VecDeque::new(),
         }
+    }
+
+    /// Returns the QPACK encoder's current dynamic table insert count.
+    #[must_use]
+    pub const fn qpack_encoder_insert_count(&self) -> u64 {
+        self.qpack_encoder.insert_count()
+    }
+
+    /// Returns the QPACK encoder's `Known Received Count` acknowledged by the peer's decoder stream.
+    #[must_use]
+    pub const fn qpack_encoder_known_received_count(&self) -> u64 {
+        self.qpack_encoder.known_received_count()
+    }
+
+    /// Returns the QPACK decoder's current dynamic table insert count.
+    #[must_use]
+    pub const fn qpack_decoder_insert_count(&self) -> u64 {
+        self.qpack_decoder.insert_count()
+    }
+
+    /// Returns the effective RFC 9218 [`Priority`] for `stream_id` (or default `u=3, i=false`).
+    #[must_use]
+    pub fn stream_priority(&self, stream_id: StreamId) -> Priority {
+        self.stream_priorities
+            .get(&stream_id)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Returns peer's advertised [`H3Settings`], once received on the peer's control stream.
@@ -231,10 +279,62 @@ impl H3Connection {
         fin: bool,
     ) -> Result<(), H3Error> {
         self.ensure_initialized(conn)?;
-        let qpack = self.qpack_encoder.encode_field_section(headers);
+        let (qpack, enc_insts) = if self.qpack_enc_tx_stream.is_some() {
+            self.qpack_encoder
+                .encode_field_section_dynamic(stream_id.as_u64(), headers)
+        } else {
+            (self.qpack_encoder.encode_field_section(headers), Vec::new())
+        };
+        if !enc_insts.is_empty()
+            && let Some(enc_sid) = self.qpack_enc_tx_stream
+        {
+            self.queue_raw_write(enc_sid, &enc_insts, false);
+        }
         let mut wire = Vec::new();
         H3Frame::Headers(qpack).encode(&mut wire)?;
         self.queue_raw_write(stream_id, &wire, fin);
+        self.flush_writes(conn)?;
+        Ok(())
+    }
+
+    /// Encodes and queues HTTP trailing headers (RFC 9114 §4.1 Trailers) on `stream_id` with `FIN`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`H3Error`] on frame encoding or QUIC write error.
+    pub fn send_trailers<const MAX_PATHS: usize, const MAX_INFLIGHT: usize>(
+        &mut self,
+        conn: &mut Connection<MAX_PATHS, MAX_INFLIGHT>,
+        stream_id: StreamId,
+        trailers: &[Header],
+    ) -> Result<(), H3Error> {
+        self.send_headers(conn, stream_id, trailers, true)
+    }
+
+    /// Sends an RFC 9218 `PRIORITY_UPDATE` frame for request stream `stream_id` on our control stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`H3Error`] if control stream initialization or encoding fails.
+    pub fn send_priority_update<const MAX_PATHS: usize, const MAX_INFLIGHT: usize>(
+        &mut self,
+        conn: &mut Connection<MAX_PATHS, MAX_INFLIGHT>,
+        stream_id: StreamId,
+        priority: Priority,
+    ) -> Result<(), H3Error> {
+        self.ensure_initialized(conn)?;
+        self.stream_priorities.insert(stream_id, priority);
+        let Some(ctrl_sid) = self.control_tx_stream else {
+            return Err(H3Error::Protocol(H3ErrorCode::InternalError));
+        };
+        let mut wire = Vec::new();
+        H3Frame::PriorityUpdate {
+            prioritized_element_id: stream_id.as_u64(),
+            priority_field_value: priority.to_field_value().into_bytes(),
+            is_push: false,
+        }
+        .encode(&mut wire)?;
+        self.queue_raw_write(ctrl_sid, &wire, false);
         self.flush_writes(conn)?;
         Ok(())
     }
@@ -360,6 +460,18 @@ impl H3Connection {
                 }
                 ConnectionEvent::DatagramReadable => {
                     self.drain_datagrams(conn)?;
+                }
+                ConnectionEvent::StreamReset { stream_id, .. } => {
+                    let had_blocked = self.streams.get_mut(&stream_id).is_some_and(|sb| {
+                        let had = !sb.blocked_headers.is_empty();
+                        sb.blocked_headers.clear();
+                        sb.rx.clear();
+                        had
+                    });
+                    if had_blocked && let Some(dec_sid) = self.qpack_dec_tx_stream {
+                        let cancel = QpackDecoder::encode_stream_cancellation(stream_id.as_u64());
+                        self.queue_raw_write(dec_sid, &cancel, false);
+                    }
                 }
                 _ => {}
             }

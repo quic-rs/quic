@@ -40,16 +40,17 @@ impl<const SLOTS: usize, const SLOT_SIZE: usize> PollUdpDriver<SLOTS, SLOT_SIZE>
     ///
     /// Returns [`IoError`] if binding fails.
     pub fn bind(mut config: IoConfig) -> Result<Self, IoError> {
-        if SLOT_SIZE < 4096 {
-            config.enable_gro = false;
-        }
+        // `std::net::UdpSocket::recv_from` does not surface `SOL_UDP`/`UDP_GRO` cmsg metadata,
+        // so GRO must stay disabled on the portable fallback driver to prevent unsplit coalesced
+        // datagrams from reaching QUIC framing.
+        config.enable_gro = false;
         let (socket, mut caps) = bind_udp_socket(config)?;
         let local_addr = socket.local_addr()?;
         caps.backend = Some(IoBackendKind::PollUdp);
         Ok(Self {
             socket,
             local_addr,
-            pool: Box::new(SlabPool::new()),
+            pool: SlabPool::<SLOTS, SLOT_SIZE>::new_boxed(),
             caps,
             pending_completions: Vec::new(),
         })

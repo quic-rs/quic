@@ -506,6 +506,39 @@ impl<const MAX_INFLIGHT: usize> SentPacketTracker<MAX_INFLIGHT> {
         self.loss_time = None;
     }
 
+    /// Discards all tracked packets with `packet_number <= max_pn` (e.g., rejected 0-RTT packets
+    /// per RFC 9002 §6.4), invoking `on_discard(pkt)` for each removed packet without counting
+    /// them as congestion loss.
+    pub fn discard_up_to_with<F>(&mut self, max_pn: u64, mut on_discard: F)
+    where
+        F: FnMut(SentPacket),
+    {
+        let mut latest_ae: Option<InstantNs> = None;
+        for slot in &mut self.slots {
+            if let Some(pkt) = *slot {
+                if pkt.packet_number <= max_pn {
+                    *slot = None;
+                    self.count = self.count.saturating_sub(1);
+                    self.bytes_in_flight = self
+                        .bytes_in_flight
+                        .saturating_sub(u64::from(pkt.sent_bytes));
+                    if pkt.ack_eliciting {
+                        self.ack_eliciting_in_flight =
+                            self.ack_eliciting_in_flight.saturating_sub(1);
+                    }
+                    on_discard(pkt);
+                } else if pkt.ack_eliciting {
+                    latest_ae =
+                        Some(latest_ae.map_or(pkt.sent_time, |prev| prev.max(pkt.sent_time)));
+                }
+            }
+        }
+        self.last_ack_eliciting_sent_time = latest_ae;
+        if self.count == 0 {
+            self.loss_time = None;
+        }
+    }
+
     /// Returns the earliest time-threshold loss deadline, if armed.
     #[must_use]
     pub const fn loss_time(&self) -> Option<InstantNs> {

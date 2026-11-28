@@ -1,9 +1,9 @@
-//! RFC 9001 §5.3 & §6 AEAD packet protection (AES-128-GCM and ChaCha20-Poly1305).
+//! RFC 9001 §5.3 & §6 AEAD packet protection (AES-128-GCM, AES-256-GCM, and ChaCha20-Poly1305).
 
 use core::fmt;
 
 use aes_gcm::aead::AeadInOut;
-use aes_gcm::{Aes128Gcm, KeyInit};
+use aes_gcm::{Aes128Gcm, Aes256Gcm, KeyInit};
 use chacha20poly1305::ChaCha20Poly1305;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -32,6 +32,8 @@ pub const CHACHA20_INTEGRITY_LIMIT: u64 = 1 << 36;
 pub(crate) enum PacketKeyKind {
     /// TLS_AES_128_GCM_SHA256 key (16 bytes).
     Aes128Gcm([u8; 16]),
+    /// TLS_AES_256_GCM_SHA384 key (32 bytes).
+    Aes256Gcm([u8; 32]),
     /// TLS_CHACHA20_POLY1305_SHA256 key (32 bytes).
     ChaCha20Poly1305([u8; 32]),
 }
@@ -49,6 +51,7 @@ impl fmt::Debug for PacketKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let suite = match self.kind {
             PacketKeyKind::Aes128Gcm(_) => "AES-128-GCM",
+            PacketKeyKind::Aes256Gcm(_) => "AES-256-GCM",
             PacketKeyKind::ChaCha20Poly1305(_) => "ChaCha20-Poly1305",
         };
         f.debug_struct("PacketKey")
@@ -65,6 +68,15 @@ impl PacketKey {
     pub const fn new_aes_128_gcm(key: [u8; 16], iv: [u8; AEAD_IV_LEN]) -> Self {
         Self {
             kind: PacketKeyKind::Aes128Gcm(key),
+            iv,
+        }
+    }
+
+    /// Constructs an AES-256-GCM packet key from raw key and IV bytes.
+    #[must_use]
+    pub const fn new_aes_256_gcm(key: [u8; 32], iv: [u8; AEAD_IV_LEN]) -> Self {
+        Self {
+            kind: PacketKeyKind::Aes256Gcm(key),
             iv,
         }
     }
@@ -88,7 +100,9 @@ impl PacketKey {
     #[must_use]
     pub const fn confidentiality_limit(&self) -> u64 {
         match self.kind {
-            PacketKeyKind::Aes128Gcm(_) => AES_GCM_CONFIDENTIALITY_LIMIT,
+            PacketKeyKind::Aes128Gcm(_) | PacketKeyKind::Aes256Gcm(_) => {
+                AES_GCM_CONFIDENTIALITY_LIMIT
+            }
             PacketKeyKind::ChaCha20Poly1305(_) => CHACHA20_CONFIDENTIALITY_LIMIT,
         }
     }
@@ -97,7 +111,7 @@ impl PacketKey {
     #[must_use]
     pub const fn integrity_limit(&self) -> u64 {
         match self.kind {
-            PacketKeyKind::Aes128Gcm(_) => AES_GCM_INTEGRITY_LIMIT,
+            PacketKeyKind::Aes128Gcm(_) | PacketKeyKind::Aes256Gcm(_) => AES_GCM_INTEGRITY_LIMIT,
             PacketKeyKind::ChaCha20Poly1305(_) => CHACHA20_INTEGRITY_LIMIT,
         }
     }
@@ -162,6 +176,13 @@ impl PacketKey {
                     .map_err(|_| CryptoError::EncryptFailed)?;
                 Ok(tag.into())
             }
+            PacketKeyKind::Aes256Gcm(key) => {
+                let cipher = Aes256Gcm::new(key.into());
+                let tag = cipher
+                    .encrypt_inout_detached((&nonce_bytes).into(), aad, payload.into())
+                    .map_err(|_| CryptoError::EncryptFailed)?;
+                Ok(tag.into())
+            }
             PacketKeyKind::ChaCha20Poly1305(key) => {
                 let cipher = ChaCha20Poly1305::new(key.into());
                 let tag = cipher
@@ -209,6 +230,12 @@ impl PacketKey {
                     .decrypt_inout_detached((&nonce_bytes).into(), aad, payload.into(), tag.into())
                     .map_err(|_| CryptoError::DecryptFailed)
             }
+            PacketKeyKind::Aes256Gcm(key) => {
+                let cipher = Aes256Gcm::new(key.into());
+                cipher
+                    .decrypt_inout_detached((&nonce_bytes).into(), aad, payload.into(), tag.into())
+                    .map_err(|_| CryptoError::DecryptFailed)
+            }
             PacketKeyKind::ChaCha20Poly1305(key) => {
                 let cipher = ChaCha20Poly1305::new(key.into());
                 cipher
@@ -223,7 +250,7 @@ impl PacketKey {
     pub(crate) fn raw_key(&self) -> &[u8] {
         match &self.kind {
             PacketKeyKind::Aes128Gcm(k) => k,
-            PacketKeyKind::ChaCha20Poly1305(k) => k,
+            PacketKeyKind::Aes256Gcm(k) | PacketKeyKind::ChaCha20Poly1305(k) => k,
         }
     }
 

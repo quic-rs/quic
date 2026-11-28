@@ -124,6 +124,10 @@ impl RxAckTracker {
         }
     }
 
+    pub(super) const fn has_received(&self) -> bool {
+        self.count > 0
+    }
+
     pub(super) fn largest_received(&self) -> u64 {
         if self.count == 0 {
             0
@@ -148,17 +152,17 @@ impl RxAckTracker {
 
 /// Fixed-capacity inline FIFO ring buffer (`#![no_std]`, zero `alloc`).
 #[derive(Debug)]
-pub(super) struct InlineQueue<T: Copy, const N: usize> {
+pub(super) struct InlineQueue<T, const N: usize> {
     items: [Option<T>; N],
     head: usize,
     tail: usize,
     len: usize,
 }
 
-impl<T: Copy, const N: usize> InlineQueue<T, N> {
+impl<T, const N: usize> InlineQueue<T, N> {
     pub(super) const fn new() -> Self {
         Self {
-            items: [None; N],
+            items: [const { None }; N],
             head: 0,
             tail: 0,
             len: 0,
@@ -185,6 +189,10 @@ impl<T: Copy, const N: usize> InlineQueue<T, N> {
         item
     }
 
+    #[cfg_attr(
+        feature = "alloc",
+        allow(dead_code, reason = "used by BoundedQueue in zero-alloc no_std builds")
+    )]
     pub(super) const fn is_empty(&self) -> bool {
         self.len == 0
     }

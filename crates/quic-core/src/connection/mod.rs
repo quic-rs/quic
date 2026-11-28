@@ -6,17 +6,21 @@
 //! packet number spaces (`draft-ietf-quic-multipath`), and BBRv3 `SO_TXTIME` pacing.
 
 mod ack;
+mod cid_mgr;
 mod config;
+mod ext;
 mod lifecycle;
 mod queue;
 mod rx;
 mod rx_frame;
 mod space;
+mod stream_table;
 mod streams;
 mod timer;
 mod tx;
 mod tx_app;
 
+pub use cid_mgr::MAX_PEER_RESET_TOKENS;
 pub use config::{
     ConnectionConfig, ConnectionEvent, CryptoLevel, MAX_DATAGRAM_PAYLOAD, MAX_INLINE_PAYLOAD,
     StreamDelivery, TlsMode,
@@ -28,18 +32,23 @@ use quic_crypto::{CipherSuite, KeySet, PacketKey, TrafficSecret, derive_initial_
 
 use crate::cc::BbrV3;
 use crate::cid::ConnectionId;
+use crate::connection::cid_mgr::CidManager;
+use crate::connection::ext::{AckFrequencyState, InlineTokenBuf};
 use crate::connection::queue::{InlineQueue, RxAckTracker};
 use crate::connection::space::{AppPathSpace, SentFrameLog};
+use crate::connection::stream_table::{BoundedQueue, StreamTable};
 use crate::error::CoreError;
 use crate::multipath::{PathContext, PathId, PathTable};
+use crate::pmtud::Dplpmtud;
+use crate::qlog::{ConnectionMetrics, QlogEvent};
 use crate::recovery::SentPacketTracker;
 use crate::state::{ConnectionState, RecvStreamState, Role, StreamId};
-use crate::stream::{CryptoStreams, MAX_ACTIVE_STREAMS, QuicStream, STREAM_BUF_CAP};
+use crate::stream::CryptoStreams;
 use crate::transport_params::TransportParameters;
 use crate::varint::VarInt;
 
-/// Maximum queued outbound datagrams.
-const MAX_QUEUED_TX_DGRAMS: usize = 8;
+/// Maximum queued outbound datagrams in zero-`alloc` `#![no_std]` mode.
+const MAX_QUEUED_TX_DGRAMS: usize = 4;
 
 /// Maximum queued inbound datagrams in pull-buffer mode.
 const MAX_QUEUED_RX_DGRAMS: usize = 2;
@@ -63,6 +72,8 @@ pub struct Connection<const MAX_PATHS: usize = 4, const MAX_INFLIGHT: usize = 64
     // Per-encryption-level keys.
     initial_tx: KeySet,
     initial_rx: KeySet,
+    zero_rtt_keys: Option<KeySet>,
+    zero_rtt_max_pn: Option<u64>,
     handshake_tx: Option<KeySet>,
     handshake_rx: Option<KeySet>,
     app_suite: CipherSuite,
@@ -90,7 +101,7 @@ pub struct Connection<const MAX_PATHS: usize = 4, const MAX_INFLIGHT: usize = 64
     crypto_streams: CryptoStreams,
 
     // Reliable application streams and RFC 9000 §2.1/§4 flow control state.
-    streams: [Option<QuicStream>; MAX_ACTIVE_STREAMS],
+    streams: StreamTable,
     next_local_bidi_seq: u64,
     next_local_uni_seq: u64,
     next_peer_bidi_seq: u64,
@@ -124,8 +135,8 @@ pub struct Connection<const MAX_PATHS: usize = 4, const MAX_INFLIGHT: usize = 64
     close_frame_pending: Option<VarInt>,
 
     // Outbound & inbound datagram queues and path control queues.
-    datagram_queue: InlineQueue<QueuedDatagram, MAX_QUEUED_TX_DGRAMS>,
-    rx_datagrams: InlineQueue<ReceivedDatagram, MAX_QUEUED_RX_DGRAMS>,
+    datagram_queue: BoundedQueue<QueuedDatagram, MAX_QUEUED_TX_DGRAMS>,
+    rx_datagrams: BoundedQueue<ReceivedDatagram, MAX_QUEUED_RX_DGRAMS>,
     path_challenges: InlineQueue<(PathId, [u8; 8]), MAX_PATH_CTRL>,
     path_responses: InlineQueue<(PathId, [u8; 8]), MAX_PATH_CTRL>,
     path_abandons: InlineQueue<(PathId, VarInt), MAX_PATH_CTRL>,
@@ -137,6 +148,20 @@ pub struct Connection<const MAX_PATHS: usize = 4, const MAX_INFLIGHT: usize = 64
     pending_crypto_readable: [bool; 3],
     pending_datagram_readable: bool,
     events: InlineQueue<ConnectionEvent, MAX_EVENTS>,
+
+    // RFC 9000 CID lifecycle, Retry/VersionNegotiation/NEW_TOKEN, DPLPMTUD, ACK_FREQUENCY, qlog/metrics.
+    original_dcid: ConnectionId,
+    retry_source_cid: Option<ConnectionId>,
+    received_retry: bool,
+    received_valid_packet: bool,
+    new_token_buf: InlineTokenBuf,
+    new_token_pending_tx: bool,
+    cid_mgr: CidManager,
+    pmtud: Dplpmtud,
+    ack_freq: AckFrequencyState,
+    metrics: ConnectionMetrics,
+    qlog_enabled: bool,
+    qlog_events: BoundedQueue<QlogEvent, 4>,
 }
 
 impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MAX_INFLIGHT> {
@@ -188,13 +213,28 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
             TlsMode::BuiltInSynthetic => local_tp.initial_max_data,
             TlsMode::ExternalTls => 0,
         };
+        let eff_buf_cap = config.effective_stream_buf_capacity();
+        let eff_max_streams = config.effective_max_active_streams();
         let default_peer_stream_data = match config.tls_mode {
-            TlsMode::BuiltInSynthetic => STREAM_BUF_CAP as u64,
+            TlsMode::BuiltInSynthetic => eff_buf_cap as u64,
             TlsMode::ExternalTls => 0,
         };
         let default_peer_streams = match config.tls_mode {
-            TlsMode::BuiltInSynthetic => MAX_ACTIVE_STREAMS as u64,
+            TlsMode::BuiltInSynthetic => eff_max_streams as u64,
             TlsMode::ExternalTls => 0,
+        };
+        let tx_dg_cap = config.max_tx_datagrams.max(MAX_QUEUED_TX_DGRAMS);
+        let rx_dg_cap = config.max_rx_datagrams.max(MAX_QUEUED_RX_DGRAMS);
+
+        let cid_mgr = CidManager::new(config.local_cid);
+        let pmtud_max = (local_tp.max_udp_payload_size as usize)
+            .max(config.max_datagram_size)
+            .min(1500) as u16;
+        let pmtud = Dplpmtud::new(pmtud_max, config.enable_pmtud);
+        let ack_freq = AckFrequencyState::new(local_tp.max_ack_delay_ms);
+        let metrics = ConnectionMetrics {
+            current_mtu: pmtud.current_mtu(),
+            ..ConnectionMetrics::default()
         };
 
         Ok(Self {
@@ -203,6 +243,8 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
             paths,
             initial_tx,
             initial_rx,
+            zero_rtt_keys: None,
+            zero_rtt_max_pn: None,
             handshake_tx: None,
             handshake_rx: None,
             app_suite: CipherSuite::Aes128GcmSha256,
@@ -222,7 +264,7 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
             last_peer_ecn_ce_init_hs: [0; 2],
             app_spaces,
             crypto_streams,
-            streams: [const { None }; MAX_ACTIVE_STREAMS],
+            streams: StreamTable::new(eff_max_streams),
             next_local_bidi_seq: 0,
             next_local_uni_seq: 0,
             next_peer_bidi_seq: 0,
@@ -252,8 +294,8 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
             handshake_done_pending: false,
             handshake_done_acked: false,
             close_frame_pending: None,
-            datagram_queue: InlineQueue::new(),
-            rx_datagrams: InlineQueue::new(),
+            datagram_queue: BoundedQueue::new(tx_dg_cap),
+            rx_datagrams: BoundedQueue::new(rx_dg_cap),
             path_challenges: InlineQueue::new(),
             path_responses: InlineQueue::new(),
             path_abandons: InlineQueue::new(),
@@ -263,7 +305,31 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
             pending_crypto_readable: [false; 3],
             pending_datagram_readable: false,
             events: InlineQueue::new(),
+            original_dcid: initial_dcid,
+            retry_source_cid: None,
+            received_retry: false,
+            received_valid_packet: false,
+            new_token_buf: InlineTokenBuf::empty(),
+            new_token_pending_tx: false,
+            cid_mgr,
+            pmtud,
+            ack_freq,
+            metrics,
+            qlog_enabled: false,
+            qlog_events: BoundedQueue::new(128),
         })
+    }
+
+    /// Returns the effective maximum RFC 9221 `DATAGRAM` payload length for this connection.
+    #[must_use]
+    pub const fn max_datagram_payload(&self) -> usize {
+        self.config.effective_max_datagram_payload()
+    }
+
+    /// Returns the effective per-stream sliding buffer capacity for this connection.
+    #[must_use]
+    pub const fn stream_buf_capacity(&self) -> usize {
+        self.config.effective_stream_buf_capacity()
     }
 
     /// Returns the active [`ConnectionConfig`].
@@ -366,7 +432,7 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
             StreamDelivery::EventChunks => {
                 let mut produced = None;
                 let mut consumed_delta = 0u64;
-                for slot in &mut self.streams {
+                for slot in self.streams.as_mut_slice() {
                     let Some(st) = slot else {
                         continue;
                     };
@@ -409,7 +475,7 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                 }
             }
             StreamDelivery::PullBuffer => {
-                for slot in &mut self.streams {
+                for slot in self.streams.as_mut_slice() {
                     let Some(st) = slot else {
                         continue;
                     };

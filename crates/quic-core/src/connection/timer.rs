@@ -71,6 +71,10 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
             }
         }
 
+        if let Some(ack_dl) = self.ack_freq.ack_deadline {
+            earliest = Some(earliest.map_or(ack_dl, |e| e.min(ack_dl)));
+        }
+
         earliest
     }
 
@@ -80,6 +84,12 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
         if self.state.poll_drain(now) {
             self.pending_closed = Some(VarInt::ZERO);
             return;
+        }
+        if let Some(ack_dl) = self.ack_freq.ack_deadline
+            && now >= ack_dl
+        {
+            self.ack_freq.immediate_ack_due = true;
+            self.ack_freq.ack_deadline = None;
         }
         if self.state.is_closed() {
             return;
@@ -170,24 +180,77 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                 let mut losses: [Option<PathLossSummary>; MAX_PATHS] = [None; MAX_PATHS];
                 let mut loss_count = 0usize;
 
+                let inflight_probe = self.pmtud.inflight_probe_pn();
+                let mut probe_lost: Option<(u64, u16)> = None;
+                let mut pmtud_lost: [(u64, u16); 64] = [(0, 0); 64];
+                let mut pmtud_lost_count = 0usize;
+
                 let paths = &mut self.paths;
+                let streams = &mut self.streams;
                 if let Some(sp) = self.app_spaces[sp_idx].as_mut() {
                     sp.sent.detect_lost_packets_with(now, &rtt_snapshot, |pkt| {
+                        let is_probe = inflight_probe == Some(pkt.packet_number);
+                        if is_probe {
+                            probe_lost = Some((pkt.packet_number, pkt.sent_bytes as u16));
+                        } else if pmtud_lost_count < pmtud_lost.len() {
+                            pmtud_lost[pmtud_lost_count] =
+                                (pkt.packet_number, pkt.sent_bytes as u16);
+                            pmtud_lost_count += 1;
+                        }
                         if let Some(p) = paths.get_mut(pkt.path_id) {
                             p.bytes_in_flight =
                                 p.bytes_in_flight.saturating_sub(u64::from(pkt.sent_bytes));
-                            p.stats.lost_packets += 1;
+                            if !is_probe {
+                                p.stats.lost_packets += 1;
+                            }
                         }
                         if let Some(rec) = sp.frames.take(pkt.packet_number) {
-                            rec.for_each(|tag| {
-                                if resolved_count < resolved.len() {
-                                    resolved[resolved_count] = tag;
-                                    resolved_count += 1;
+                            rec.for_each(|tag| match tag {
+                                SentFrameTag::Stream {
+                                    stream_id,
+                                    offset,
+                                    len,
+                                    fin,
+                                } => {
+                                    streams
+                                        .resolve_stream_frame(stream_id, offset, len, fin, false);
+                                }
+                                other => {
+                                    if resolved_count < resolved.len() {
+                                        resolved[resolved_count] = other;
+                                        resolved_count += 1;
+                                    }
                                 }
                             });
                         }
-                        record_loss_summary(&mut losses, &mut loss_count, pkt);
+                        if !is_probe {
+                            record_loss_summary(&mut losses, &mut loss_count, pkt);
+                        }
                     });
+                }
+
+                if let Some((pn, sent_bytes)) = probe_lost {
+                    let _ = self.pmtud.on_packet_lost(pn, sent_bytes, now);
+                }
+                self.metrics.packets_lost = self
+                    .metrics
+                    .packets_lost
+                    .saturating_add(pmtud_lost_count as u64);
+                for &(pn, sent_bytes) in &pmtud_lost[..pmtud_lost_count] {
+                    self.record_qlog(crate::qlog::QlogEvent::PacketLost {
+                        time: now,
+                        space: PacketNumberSpace::ApplicationData,
+                        path_id: pid,
+                        pn,
+                    });
+                    if let Some(new_mtu) = self.pmtud.on_packet_lost(pn, sent_bytes, now) {
+                        self.metrics.current_mtu = new_mtu;
+                        self.config.max_datagram_size = usize::from(new_mtu);
+                        self.record_qlog(crate::qlog::QlogEvent::PmtudUpdated {
+                            time: now,
+                            mtu: new_mtu,
+                        });
+                    }
                 }
 
                 for &tag in &resolved[..resolved_count] {
@@ -248,7 +311,8 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                     failed.abandon(err_code);
                 }
                 // Requeue any unacked frames from the abandoned path's tracker so they move
-                // immediately onto the promoted backup path.
+                // immediately onto the promoted backup path. Resolve `STREAM` frames inline so
+                // high-inflight coalesced packets never overflow the fixed control-tag buffer.
                 let mut rescued: [SentFrameTag; 64] = [SentFrameTag::HandshakeDone; 64];
                 let mut rescued_count = 0usize;
                 if let Some(sp) = self
@@ -258,16 +322,28 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                     .find(|sp| sp.path_id == failed_pid)
                 {
                     let paths = &mut self.paths;
+                    let streams = &mut self.streams;
                     sp.sent.discard_all_with(|pkt| {
                         if let Some(p) = paths.get_mut(pkt.path_id) {
                             p.bytes_in_flight =
                                 p.bytes_in_flight.saturating_sub(u64::from(pkt.sent_bytes));
                         }
                         if let Some(rec) = sp.frames.take(pkt.packet_number) {
-                            rec.for_each(|tag| {
-                                if rescued_count < rescued.len() {
-                                    rescued[rescued_count] = tag;
-                                    rescued_count += 1;
+                            rec.for_each(|tag| match tag {
+                                SentFrameTag::Stream {
+                                    stream_id,
+                                    offset,
+                                    len,
+                                    fin,
+                                } => {
+                                    streams
+                                        .resolve_stream_frame(stream_id, offset, len, fin, false);
+                                }
+                                other => {
+                                    if rescued_count < rescued.len() {
+                                        rescued[rescued_count] = other;
+                                        rescued_count += 1;
+                                    }
                                 }
                             });
                         }

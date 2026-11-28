@@ -26,7 +26,7 @@ pub use aead::{AEAD_TAG_LEN, PacketKey};
 pub use error::CryptoError;
 pub use hp::{HEADER_SAMPLE_LEN, HeaderProtectionKey, apply_hp, remove_hp};
 pub use kdf::{
-    CipherSuite, InitialKeyPair, KeySet, QuicVersion, TrafficSecret, derive_initial_keys,
-    hkdf_expand_label,
+    CipherSuite, InitialKeyPair, KeySet, QuicVersion, TrafficSecret, compute_token_mac,
+    derive_initial_keys, derive_stateless_reset_token, hkdf_expand_label, hkdf_expand_label_sha384,
 };
 pub use retry::{RETRY_TAG_LEN, compute_retry_integrity_tag, verify_retry_integrity_tag};

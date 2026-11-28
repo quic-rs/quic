@@ -18,6 +18,8 @@ pub enum CryptoError {
     InvalidPacketNumberLength,
     /// Retry integrity tag did not match the expected value.
     InvalidRetryTag,
+    /// Traffic secret or key length does not match the selected cipher suite.
+    InvalidKeyLength,
 }
 
 impl fmt::Display for CryptoError {
@@ -29,6 +31,7 @@ impl fmt::Display for CryptoError {
             Self::InvalidHeaderLength => f.write_str("packet header too short for protection"),
             Self::InvalidPacketNumberLength => f.write_str("packet number length out of range"),
             Self::InvalidRetryTag => f.write_str("retry integrity tag mismatch"),
+            Self::InvalidKeyLength => f.write_str("secret or key length does not match suite"),
         }
     }
 }

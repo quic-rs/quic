@@ -1,5 +1,8 @@
 //! Per-space sent-frame metadata and `draft-ietf-quic-multipath` per-path 1-RTT packet number spaces.
 
+#[cfg(feature = "alloc")]
+use alloc::vec::Vec;
+
 use crate::connection::queue::RxAckTracker;
 use crate::multipath::PathId;
 use crate::recovery::SentPacketTracker;
@@ -56,6 +59,45 @@ pub(super) enum SentFrameTag {
     },
     /// Multipath `PATH_ABANDON` frame.
     PathAbandon { path_id: PathId, error_code: VarInt },
+    /// `NEW_CONNECTION_ID` frame carrying local sequence number.
+    NewConnectionId(u64),
+    /// `RETIRE_CONNECTION_ID` frame carrying peer sequence number.
+    RetireConnectionId(u64),
+    /// Server `NEW_TOKEN` address-validation frame.
+    NewToken,
+    /// `draft-ietf-quic-ack-frequency` `ACK_FREQUENCY` frame.
+    AckFrequency,
+    /// `draft-ietf-quic-ack-frequency` `IMMEDIATE_ACK` frame.
+    ImmediateAck,
+}
+
+/// Maximum additional coalesced `STREAM` frames tracked per 1-RTT packet beyond `primary`.
+///
+/// With `alloc`, up to `8` `STREAM` frames (`1` primary + `7` extra) can be coalesced into one
+/// 1-RTT packet. In zero-`alloc` `#![no_std]` builds, up to `4` (`1` primary + `3` extra) can
+/// be coalesced while keeping `Connection<2, 32>` strictly within the 32 KiB embedded SRAM budget.
+#[cfg(feature = "alloc")]
+pub(super) const MAX_EXTRA_STREAM_TAGS: usize = 7;
+/// Maximum additional coalesced `STREAM` frames tracked per 1-RTT packet in zero-`alloc` `#![no_std]`.
+#[cfg(not(feature = "alloc"))]
+pub(super) const MAX_EXTRA_STREAM_TAGS: usize = 3;
+
+/// Compact reliable `STREAM` frame range metadata for coalesced 1-RTT packet tracking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct StreamFrameTag {
+    pub(super) stream_id: StreamId,
+    pub(super) offset: u64,
+    pub(super) len: u16,
+    pub(super) fin: bool,
+}
+
+impl StreamFrameTag {
+    const EMPTY: Self = Self {
+        stream_id: StreamId::from_varint(VarInt::ZERO),
+        offset: 0,
+        len: 0,
+        fin: false,
+    };
 }
 
 /// Reliable frames recorded for a single in-flight packet number.
@@ -63,6 +105,8 @@ pub(super) enum SentFrameTag {
 pub(super) struct SentPacketFrames {
     pub(super) packet_number: u64,
     pub(super) primary: Option<SentFrameTag>,
+    pub(super) extra_streams: [StreamFrameTag; MAX_EXTRA_STREAM_TAGS],
+    pub(super) extra_stream_count: u8,
     pub(super) ctrl_flags: u8,
 }
 
@@ -71,8 +115,16 @@ impl SentPacketFrames {
         Self {
             packet_number,
             primary: None,
+            extra_streams: [StreamFrameTag::EMPTY; MAX_EXTRA_STREAM_TAGS],
+            extra_stream_count: 0,
             ctrl_flags: 0,
         }
+    }
+
+    pub(super) const fn can_push_stream(&self, max_extra: usize) -> bool {
+        self.primary.is_none()
+            || ((self.extra_stream_count as usize) < MAX_EXTRA_STREAM_TAGS
+                && (self.extra_stream_count as usize) < max_extra)
     }
 
     pub(super) fn push(&mut self, tag: SentFrameTag) {
@@ -93,6 +145,27 @@ impl SentPacketFrames {
             SentFrameTag::StreamsBlocked {
                 bidirectional: false,
             } => self.ctrl_flags |= CTRL_STREAMS_BLOCKED_UNI,
+            SentFrameTag::Stream {
+                stream_id,
+                offset,
+                len,
+                fin,
+            } => {
+                if self.primary.is_none() {
+                    self.primary = Some(tag);
+                } else if (self.extra_stream_count as usize) < MAX_EXTRA_STREAM_TAGS {
+                    let idx = usize::from(self.extra_stream_count);
+                    self.extra_streams[idx] = StreamFrameTag {
+                        stream_id,
+                        offset,
+                        len,
+                        fin,
+                    };
+                    self.extra_stream_count += 1;
+                } else {
+                    debug_assert!(false, "SentPacketFrames extra stream capacity exceeded");
+                }
+            }
             other => {
                 debug_assert!(
                     self.primary.is_none(),
@@ -108,7 +181,7 @@ impl SentPacketFrames {
     }
 
     pub(super) const fn is_empty(&self) -> bool {
-        self.primary.is_none() && self.ctrl_flags == 0
+        self.primary.is_none() && self.extra_stream_count == 0 && self.ctrl_flags == 0
     }
 
     pub(super) fn for_each(&self, mut f: impl FnMut(SentFrameTag)) {
@@ -147,6 +220,18 @@ impl SentPacketFrames {
         if let Some(tag) = self.primary {
             f(tag);
         }
+        for &st in self
+            .extra_streams
+            .iter()
+            .take(usize::from(self.extra_stream_count).min(MAX_EXTRA_STREAM_TAGS))
+        {
+            f(SentFrameTag::Stream {
+                stream_id: st.stream_id,
+                offset: st.offset,
+                len: st.len,
+                fin: st.fin,
+            });
+        }
     }
 }
 
@@ -172,9 +257,9 @@ impl<const MAX_INFLIGHT: usize> SentFrameLog<MAX_INFLIGHT> {
         }
     }
 
-    pub(super) fn insert(&mut self, rec: SentPacketFrames) {
+    pub(super) fn insert(&mut self, rec: SentPacketFrames) -> Option<usize> {
         if rec.is_empty() {
-            return;
+            return None;
         }
         for i in 0..MAX_INFLIGHT {
             if !self.occupied[i] {
@@ -182,20 +267,30 @@ impl<const MAX_INFLIGHT: usize> SentFrameLog<MAX_INFLIGHT> {
                 self.primaries[i] = rec.primary;
                 self.ctrl_flags[i] = rec.ctrl_flags;
                 self.occupied[i] = true;
-                return;
+                return Some(i);
             }
         }
+        None
     }
 
     pub(super) fn take(&mut self, packet_number: u64) -> Option<SentPacketFrames> {
+        self.take_with_slot(packet_number).map(|(_, rec)| rec)
+    }
+
+    fn take_with_slot(&mut self, packet_number: u64) -> Option<(usize, SentPacketFrames)> {
         for i in 0..MAX_INFLIGHT {
             if self.occupied[i] && self.packet_numbers[i] == packet_number {
                 self.occupied[i] = false;
-                return Some(SentPacketFrames {
-                    packet_number: self.packet_numbers[i],
-                    primary: self.primaries[i],
-                    ctrl_flags: self.ctrl_flags[i],
-                });
+                return Some((
+                    i,
+                    SentPacketFrames {
+                        packet_number: self.packet_numbers[i],
+                        primary: self.primaries[i],
+                        extra_streams: [StreamFrameTag::EMPTY; MAX_EXTRA_STREAM_TAGS],
+                        extra_stream_count: 0,
+                        ctrl_flags: self.ctrl_flags[i],
+                    },
+                ));
             }
         }
         None
@@ -203,6 +298,150 @@ impl<const MAX_INFLIGHT: usize> SentFrameLog<MAX_INFLIGHT> {
 
     pub(super) fn clear(&mut self) {
         self.occupied.fill(false);
+    }
+}
+
+/// Sidecar storage for coalesced extra `STREAM` frame tags on 1-RTT packets.
+///
+/// Uses a lazy `Vec` (zero allocations when packets carry a single full-MTU `STREAM` frame)
+/// when `alloc` is enabled, and a compact 64-byte inline sidecar in zero-`alloc` `#![no_std]`
+/// so `Connection<2, 32>` stays strictly under 32 KiB.
+#[derive(Debug)]
+pub(super) struct AppFrameLog<const MAX_INFLIGHT: usize> {
+    base: SentFrameLog<MAX_INFLIGHT>,
+    #[cfg(feature = "alloc")]
+    extra_streams: Vec<(u64, StreamFrameTag)>,
+    #[cfg(not(feature = "alloc"))]
+    extra_stream_ids: [StreamId; MAX_EXTRA_STREAM_TAGS],
+    #[cfg(not(feature = "alloc"))]
+    extra_offsets: [u64; MAX_EXTRA_STREAM_TAGS],
+    #[cfg(not(feature = "alloc"))]
+    extra_len_fin: [u16; MAX_EXTRA_STREAM_TAGS],
+    #[cfg(not(feature = "alloc"))]
+    extra_slot_indices: [u16; MAX_EXTRA_STREAM_TAGS],
+}
+
+impl<const MAX_INFLIGHT: usize> AppFrameLog<MAX_INFLIGHT> {
+    pub(super) const fn new() -> Self {
+        Self {
+            base: SentFrameLog::new(),
+            #[cfg(feature = "alloc")]
+            extra_streams: Vec::new(),
+            #[cfg(not(feature = "alloc"))]
+            extra_stream_ids: [StreamId::from_varint(VarInt::ZERO); MAX_EXTRA_STREAM_TAGS],
+            #[cfg(not(feature = "alloc"))]
+            extra_offsets: [0; MAX_EXTRA_STREAM_TAGS],
+            #[cfg(not(feature = "alloc"))]
+            extra_len_fin: [0; MAX_EXTRA_STREAM_TAGS],
+            #[cfg(not(feature = "alloc"))]
+            extra_slot_indices: [u16::MAX; MAX_EXTRA_STREAM_TAGS],
+        }
+    }
+
+    /// Maximum number of additional coalesced `STREAM` frames that can be recorded right now.
+    #[must_use]
+    pub(super) fn available_extra_stream_slots(&self) -> usize {
+        #[cfg(feature = "alloc")]
+        {
+            MAX_EXTRA_STREAM_TAGS
+        }
+        #[cfg(not(feature = "alloc"))]
+        {
+            self.extra_slot_indices
+                .iter()
+                .filter(|&&slot| slot == u16::MAX)
+                .count()
+        }
+    }
+
+    pub(super) fn insert(&mut self, rec: SentPacketFrames) {
+        let Some(slot_idx) = self.base.insert(rec) else {
+            return;
+        };
+        let extra_count = usize::from(rec.extra_stream_count).min(MAX_EXTRA_STREAM_TAGS);
+        if extra_count == 0 {
+            return;
+        }
+        #[cfg(feature = "alloc")]
+        {
+            let _ = slot_idx;
+            for &st in rec.extra_streams.iter().take(extra_count) {
+                self.extra_streams.push((rec.packet_number, st));
+            }
+        }
+        #[cfg(not(feature = "alloc"))]
+        {
+            let slot_u16 = slot_idx as u16;
+            let mut written = 0usize;
+            for k in 0..MAX_EXTRA_STREAM_TAGS {
+                if written >= extra_count {
+                    break;
+                }
+                if self.extra_slot_indices[k] == u16::MAX {
+                    let st = rec.extra_streams[written];
+                    self.extra_stream_ids[k] = st.stream_id;
+                    self.extra_offsets[k] = st.offset;
+                    self.extra_len_fin[k] = (st.len & 0x7fff) | (u16::from(st.fin) << 15);
+                    self.extra_slot_indices[k] = slot_u16;
+                    written += 1;
+                }
+            }
+            debug_assert_eq!(
+                written, extra_count,
+                "no_std extra stream sidecar exhausted"
+            );
+        }
+    }
+
+    pub(super) fn take(&mut self, packet_number: u64) -> Option<SentPacketFrames> {
+        let (slot_idx, mut rec) = self.base.take_with_slot(packet_number)?;
+        #[cfg(feature = "alloc")]
+        {
+            let _ = slot_idx;
+            let mut i = 0;
+            while i < self.extra_streams.len() {
+                if self.extra_streams[i].0 == packet_number {
+                    let (_, st) = self.extra_streams.swap_remove(i);
+                    let idx = usize::from(rec.extra_stream_count);
+                    if idx < MAX_EXTRA_STREAM_TAGS {
+                        rec.extra_streams[idx] = st;
+                        rec.extra_stream_count += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        #[cfg(not(feature = "alloc"))]
+        {
+            let slot_u16 = slot_idx as u16;
+            for k in 0..MAX_EXTRA_STREAM_TAGS {
+                if self.extra_slot_indices[k] == slot_u16 {
+                    self.extra_slot_indices[k] = u16::MAX;
+                    let idx = usize::from(rec.extra_stream_count);
+                    if idx < MAX_EXTRA_STREAM_TAGS {
+                        let packed = self.extra_len_fin[k];
+                        rec.extra_streams[idx] = StreamFrameTag {
+                            stream_id: self.extra_stream_ids[k],
+                            offset: self.extra_offsets[k],
+                            len: packed & 0x7fff,
+                            fin: (packed & 0x8000) != 0,
+                        };
+                        rec.extra_stream_count += 1;
+                    }
+                }
+            }
+        }
+        Some(rec)
+    }
+
+    #[allow(dead_code, reason = "symmetry with SentFrameLog::clear")]
+    pub(super) fn clear(&mut self) {
+        self.base.clear();
+        #[cfg(feature = "alloc")]
+        self.extra_streams.clear();
+        #[cfg(not(feature = "alloc"))]
+        self.extra_slot_indices.fill(u16::MAX);
     }
 }
 
@@ -215,7 +454,7 @@ pub(super) struct AppPathSpace<const MAX_INFLIGHT: usize> {
     pub(super) path_id: PathId,
     pub(super) next_pn: u64,
     pub(super) sent: SentPacketTracker<MAX_INFLIGHT>,
-    pub(super) frames: SentFrameLog<MAX_INFLIGHT>,
+    pub(super) frames: AppFrameLog<MAX_INFLIGHT>,
     pub(super) rx_acks: RxAckTracker,
     pub(super) pto_probe: bool,
     pub(super) last_peer_ecn_ce: u64,
@@ -227,7 +466,7 @@ impl<const MAX_INFLIGHT: usize> AppPathSpace<MAX_INFLIGHT> {
             path_id,
             next_pn: 0,
             sent: SentPacketTracker::new(),
-            frames: SentFrameLog::new(),
+            frames: AppFrameLog::new(),
             rx_acks: RxAckTracker::new(),
             pto_probe: false,
             last_peer_ecn_ce: 0,

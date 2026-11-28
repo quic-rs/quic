@@ -164,6 +164,50 @@ impl<const SLOTS: usize, const SLOT_SIZE: usize> Default for SlabPool<SLOTS, SLO
 }
 
 impl<const SLOTS: usize, const SLOT_SIZE: usize> SlabPool<SLOTS, SLOT_SIZE> {
+    /// Allocates a [`SlabPool`] directly on the heap without placing the `[SLOTS; SLOT_SIZE]`
+    /// backing array on the call stack (safe for large high-throughput pools even in debug builds).
+    ///
+    /// # Panics
+    ///
+    /// Panics at compile time if `SLOTS >= u16::MAX as usize` or `SLOT_SIZE > u16::MAX as usize`,
+    /// or aborts on out-of-memory allocation failure.
+    #[cfg(feature = "std")]
+    #[must_use]
+    pub fn new_boxed() -> std::boxed::Box<Self> {
+        const {
+            assert!(SLOTS < u16::MAX as usize, "SLOTS must be < 65535");
+            assert!(SLOT_SIZE <= u16::MAX as usize, "SLOT_SIZE must fit in u16");
+        }
+        let layout = core::alloc::Layout::new::<Self>();
+        // SAFETY: `Self` is allocated with exact size & alignment via `alloc_zeroed`; all bytes of
+        // `data` are valid zeroed `u8`s, and `meta`, `free_head`, `allocated`, and `in_flight` are
+        // explicitly initialized via `ptr::addr_of_mut!` before creating the `Box<Self>`.
+        unsafe {
+            let raw = std::alloc::alloc_zeroed(layout).cast::<Self>();
+            if raw.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            let meta_ptr = core::ptr::addr_of_mut!((*raw).meta).cast::<Cell<SlotMeta>>();
+            for i in 0..SLOTS {
+                let mut m = SlotMeta::EMPTY;
+                m.next_free = if i + 1 < SLOTS {
+                    (i + 1) as u16
+                } else {
+                    FREE_LIST_END
+                };
+                meta_ptr.add(i).write(Cell::new(m));
+            }
+            core::ptr::addr_of_mut!((*raw).free_head).write(Cell::new(if SLOTS > 0 {
+                0
+            } else {
+                FREE_LIST_END
+            }));
+            core::ptr::addr_of_mut!((*raw).allocated).write(Cell::new(0));
+            core::ptr::addr_of_mut!((*raw).in_flight).write(Cell::new(0));
+            std::boxed::Box::from_raw(raw)
+        }
+    }
+
     /// Creates a new empty slab pool with all `SLOTS` available.
     ///
     /// # Panics

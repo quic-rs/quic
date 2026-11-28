@@ -9,7 +9,10 @@ description = "Completion-first, thread-per-core zero-copy I/O data plane (Linux
 
 [dependencies]
 quic-buf = { workspace = true, features = ["std"] }
+quic-core = { workspace = true, features = ["std"] }
+quic-crypto = { workspace = true, features = ["std"] }
 quic-lb = { workspace = true, features = ["std"] }
+quic-tls-rustls.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring.workspace = true

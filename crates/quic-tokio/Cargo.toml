@@ -1,0 +1,21 @@
+[package]
+name = "quic-tokio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Ergonomic Send + Sync Tokio async adapter over quic-uring's thread-per-core Endpoint runtime"
+
+[dependencies]
+quic-core = { workspace = true, features = ["std"] }
+quic-tls-rustls.workspace = true
+quic-uring.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+quic-tls-rustls = { workspace = true, features = ["test-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "time"] }
+
+[lints]
+workspace = true

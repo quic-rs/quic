@@ -1,6 +1,7 @@
 //! Unified completion-first driver and Thread-per-Core shared-nothing worker scaffolding.
 
 use std::net::{SocketAddr, UdpSocket};
+use std::time::Duration;
 
 use quic_buf::{SlabPool, TxDatagram};
 use quic_lb::{CidRouter, LbConfig, LbError, RouteDecision};
@@ -11,7 +12,7 @@ use crate::fallback::PollUdpDriver;
 use crate::iocp::IocpDriver;
 #[cfg(target_os = "linux")]
 use crate::uring::UringDriver;
-use crate::{IoCompletion, IoConfig, IoError, SocketCapabilities};
+use crate::{IoCompletion, IoConfig, IoError, IoWaker, SocketCapabilities};
 
 /// Cross-platform completion-first UDP driver that automatically selects native Linux `io_uring`
 /// or native Windows IOCP (with pinned [`SlabPool`] buffers) when supported and falls back to
@@ -119,6 +120,41 @@ impl<const SLOTS: usize, const SLOT_SIZE: usize> CompletionDriver<SLOTS, SLOT_SI
         }
     }
 
+    /// Returns a thread-safe [`IoWaker`] for waking this driver out of a blocking wait.
+    #[must_use]
+    pub fn waker(&mut self) -> IoWaker {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Uring(u) => u.waker(),
+            #[cfg(windows)]
+            Self::Iocp(_) => IoWaker::noop(),
+            Self::PollUdp(_) => IoWaker::noop(),
+        }
+    }
+
+    /// Returns `true` if this driver supports zero-sleep blocking wait with an active waker.
+    #[must_use]
+    pub fn supports_blocking_wait(&self) -> bool {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Uring(u) => u.has_waker(),
+            #[cfg(windows)]
+            Self::Iocp(_) => false,
+            Self::PollUdp(_) => false,
+        }
+    }
+
+    /// Returns and clears whether a wakeup notification was harvested since the last check.
+    pub fn take_woken(&mut self) -> bool {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Uring(u) => u.take_woken(),
+            #[cfg(windows)]
+            Self::Iocp(_) => false,
+            Self::PollUdp(_) => false,
+        }
+    }
+
     /// Polls ready TX/RX completions into `out`.
     ///
     /// # Errors
@@ -129,13 +165,31 @@ impl<const SLOTS: usize, const SLOT_SIZE: usize> CompletionDriver<SLOTS, SLOT_SI
         wait_min: usize,
         out: &mut Vec<IoCompletion>,
     ) -> Result<usize, IoError> {
+        self.poll_completions_timeout(wait_min, None, out)
+    }
+
+    /// Polls ready TX/RX completions into `out`, optionally waiting up to `timeout` for
+    /// `wait_min` completions on backends that support blocking waits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IoError`] on fatal OS error.
+    pub fn poll_completions_timeout(
+        &mut self,
+        wait_min: usize,
+        timeout: Option<Duration>,
+        out: &mut Vec<IoCompletion>,
+    ) -> Result<usize, IoError> {
         match self {
             #[cfg(target_os = "linux")]
-            Self::Uring(u) => u.poll_completions(wait_min, out),
+            Self::Uring(u) => u.poll_completions_timeout(wait_min, timeout, out),
             #[cfg(windows)]
-            Self::Iocp(i) => i.poll_completions(wait_min, out),
+            Self::Iocp(i) => {
+                let _ = timeout;
+                i.poll_completions(wait_min, out)
+            }
             Self::PollUdp(p) => {
-                let _ = wait_min;
+                let _ = (wait_min, timeout);
                 p.poll_completions(out)
             }
         }
@@ -182,6 +236,25 @@ impl<const SLOTS: usize, const SLOT_SIZE: usize> CoreWorker<SLOTS, SLOT_SIZE> {
     ) -> Result<Self, IoError> {
         let mut io_cfg = IoConfig::new(tpc.bind_addr);
         io_cfg.reuseport = true;
+        Self::bind_with_io_config(core_id, io_cfg, tpc, lb_cfg)
+    }
+
+    /// Creates a per-core worker shard honoring explicit [`IoConfig`] flags (such as
+    /// `prefer_io_uring`, ring depth, and offload toggles) alongside `tpc` sharding settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IoError`] if binding fails.
+    pub fn bind_with_io_config(
+        core_id: u32,
+        mut io_cfg: IoConfig,
+        tpc: ThreadPerCoreConfig,
+        lb_cfg: Option<LbConfig>,
+    ) -> Result<Self, IoError> {
+        io_cfg.bind_addr = tpc.bind_addr;
+        if tpc.num_cores > 1 {
+            io_cfg.reuseport = true;
+        }
         let driver = CompletionDriver::bind(io_cfg)?;
 
         let mut bpf_attached = false;
@@ -202,6 +275,12 @@ impl<const SLOTS: usize, const SLOT_SIZE: usize> CoreWorker<SLOTS, SLOT_SIZE> {
             router,
             bpf_attached,
         })
+    }
+
+    /// Returns active kernel/socket capabilities for this worker's completion driver.
+    #[must_use]
+    pub fn capabilities(&self) -> SocketCapabilities {
+        self.driver.capabilities()
     }
 
     /// Returns this worker's shard/core identifier.
@@ -226,6 +305,12 @@ impl<const SLOTS: usize, const SLOT_SIZE: usize> CoreWorker<SLOTS, SLOT_SIZE> {
     #[must_use]
     pub fn socket(&self) -> &UdpSocket {
         self.driver.socket()
+    }
+
+    /// Returns a shared reference to this core's pinned [`SlabPool`].
+    #[must_use]
+    pub fn pool(&self) -> &SlabPool<SLOTS, SLOT_SIZE> {
+        self.driver.pool()
     }
 
     /// Returns a mutable reference to this core's completion driver.

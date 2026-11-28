@@ -1,5 +1,8 @@
 //! Configuration, delivery mode, and event types for [`Connection`](super::Connection).
 
+#[cfg(feature = "alloc")]
+use alloc::vec::Vec;
+
 use quic_crypto::QuicVersion;
 
 use crate::cc::DEFAULT_MSS;
@@ -92,10 +95,30 @@ pub struct ConnectionConfig {
     /// Stream and datagram delivery mode.
     pub stream_delivery: StreamDelivery,
     /// Maximum accepted RFC 9221 `DATAGRAM` payload length (defaults to [`MAX_INLINE_PAYLOAD`];
-    /// may be raised up to [`MAX_DATAGRAM_PAYLOAD`] in [`StreamDelivery::PullBuffer`] mode).
+    /// may be raised up to [`MAX_DATAGRAM_PAYLOAD`] in zero-`alloc` `no_std`, or up to full MTU
+    /// `1280`–`1500+` bytes when the `alloc` feature is enabled).
     pub max_datagram_payload: usize,
+    /// Per-stream sliding buffer capacity in bytes (defaults to [`STREAM_BUF_CAP`] = 400 B for
+    /// zero-`alloc` `no_std`; configurable to `64 KiB+` when `alloc` is enabled).
+    pub stream_buf_capacity: usize,
+    /// Maximum concurrent active QUIC streams (defaults to [`MAX_ACTIVE_STREAMS`] = 9 for
+    /// zero-`alloc` `no_std`; configurable to hundreds/thousands when `alloc` is enabled).
+    pub max_active_streams: usize,
+    /// Maximum queued outbound datagrams awaiting transmission.
+    pub max_tx_datagrams: usize,
+    /// Maximum queued inbound datagrams awaiting `recv_datagram` in `PullBuffer` mode.
+    pub max_rx_datagrams: usize,
     /// Local QUIC transport parameters advertised to the peer and enforced on RX.
     pub local_transport_params: TransportParameters,
+    /// Optional address-validation token (from a previous `NEW_TOKEN`) sent in client Initial packets.
+    pub initial_token: [u8; crate::packet_special::MAX_RETRY_TOKEN_LEN],
+    /// Valid prefix length of `initial_token`.
+    pub initial_token_len: u8,
+    /// Enable active RFC 8899 DPLPMTUD MTU probing (default `false` in compact mode, `true` in high-throughput).
+    pub enable_pmtud: bool,
+    /// Automatically negotiate `draft-ietf-quic-ack-frequency` once peer transport parameters
+    /// advertise `min_ack_delay` (default `false` in compact mode, `true` in high-throughput).
+    pub enable_ack_frequency: bool,
 }
 
 impl ConnectionConfig {
@@ -130,7 +153,15 @@ impl ConnectionConfig {
             tls_mode: TlsMode::BuiltInSynthetic,
             stream_delivery: StreamDelivery::EventChunks,
             max_datagram_payload: MAX_INLINE_PAYLOAD,
+            stream_buf_capacity: STREAM_BUF_CAP,
+            max_active_streams: MAX_ACTIVE_STREAMS,
+            max_tx_datagrams: 8,
+            max_rx_datagrams: 2,
             local_transport_params,
+            initial_token: [0u8; crate::packet_special::MAX_RETRY_TOKEN_LEN],
+            initial_token_len: 0,
+            enable_pmtud: false,
+            enable_ack_frequency: false,
         }
     }
 
@@ -143,6 +174,162 @@ impl ConnectionConfig {
         self.max_datagram_payload = MAX_DATAGRAM_PAYLOAD;
         self.local_transport_params.max_datagram_frame_size = Some(MAX_DATAGRAM_PAYLOAD as u64);
         self
+    }
+
+    /// Configures a high-throughput server/client profile with large sliding stream windows
+    /// (`256 KiB`), high concurrent stream limits (`256`), `draft-ietf-quic-ack-frequency`
+    /// negotiation (`min_ack_delay = 1 ms`), and full-MTU (`1450 B`) WebTransport / MASQUE
+    /// datagrams without capsule fallback.
+    ///
+    /// In zero-`alloc` `#![no_std]` builds, effective capacities clamp cleanly to the compile-time
+    /// embedded bounds (`STREAM_BUF_CAP`, `MAX_ACTIVE_STREAMS`, `MAX_DATAGRAM_PAYLOAD`).
+    #[must_use]
+    pub fn with_high_throughput_profile(mut self) -> Self {
+        self.stream_delivery = StreamDelivery::PullBuffer;
+        self.stream_buf_capacity = 262_144;
+        self.max_active_streams = 256;
+        self.max_datagram_payload = 1450;
+        self.max_datagram_size = 1472;
+        self.max_tx_datagrams = 64;
+        self.max_rx_datagrams = 64;
+        let eff_buf = self.effective_stream_buf_capacity() as u64;
+        let eff_streams = self.effective_max_active_streams() as u64;
+        let eff_dgram = self.effective_max_datagram_payload() as u64;
+        self.local_transport_params.max_udp_payload_size = 1472;
+        self.local_transport_params.initial_max_data = eff_buf.saturating_mul(16);
+        self.local_transport_params
+            .initial_max_stream_data_bidi_local = eff_buf;
+        self.local_transport_params
+            .initial_max_stream_data_bidi_remote = eff_buf;
+        self.local_transport_params.initial_max_stream_data_uni = eff_buf;
+        self.local_transport_params.initial_max_streams_bidi = eff_streams;
+        self.local_transport_params.initial_max_streams_uni = eff_streams;
+        self.local_transport_params.max_datagram_frame_size = Some(eff_dgram);
+        self.local_transport_params.min_ack_delay_us = Some(1_000);
+        self.enable_ack_frequency = true;
+        self
+    }
+
+    /// Configures an initial address-validation token (received from a prior `NEW_TOKEN` frame)
+    /// to include in the client's Initial packets.
+    #[must_use]
+    pub fn with_initial_token(mut self, token: &[u8]) -> Self {
+        let len = token.len().min(crate::packet_special::MAX_RETRY_TOKEN_LEN);
+        self.initial_token[..len].copy_from_slice(&token[..len]);
+        self.initial_token_len = len as u8;
+        self
+    }
+
+    /// Enables or disables active RFC 8899 DPLPMTUD MTU probing.
+    #[must_use]
+    pub const fn with_pmtud(mut self, enabled: bool) -> Self {
+        self.enable_pmtud = enabled;
+        self
+    }
+
+    /// Sets the per-stream sliding buffer capacity (clamped to [`STREAM_BUF_CAP`] without `alloc`)
+    /// and updates local initial stream/connection flow-control windows accordingly.
+    #[must_use]
+    pub fn with_stream_buf_capacity(mut self, capacity: usize) -> Self {
+        self.stream_buf_capacity = capacity.max(1);
+        let eff = self.effective_stream_buf_capacity() as u64;
+        self.local_transport_params
+            .initial_max_stream_data_bidi_local = eff;
+        self.local_transport_params
+            .initial_max_stream_data_bidi_remote = eff;
+        self.local_transport_params.initial_max_stream_data_uni = eff;
+        if self.local_transport_params.initial_max_data < eff.saturating_mul(4) {
+            self.local_transport_params.initial_max_data = eff.saturating_mul(4);
+        }
+        self
+    }
+
+    /// Sets the maximum concurrent active stream count (clamped to [`MAX_ACTIVE_STREAMS`] without
+    /// `alloc`) and updates local `initial_max_streams_*` transport parameters.
+    #[must_use]
+    pub fn with_max_active_streams(mut self, max_streams: usize) -> Self {
+        self.max_active_streams = max_streams.max(1);
+        let eff = self.effective_max_active_streams() as u64;
+        self.local_transport_params.initial_max_streams_bidi = eff;
+        self.local_transport_params.initial_max_streams_uni = eff;
+        self
+    }
+
+    /// Sets the maximum accepted/transmitted RFC 9221 `DATAGRAM` payload size (clamped to
+    /// [`MAX_DATAGRAM_PAYLOAD`] without `alloc`, or `65_535` with `alloc`) and updates
+    /// `max_datagram_frame_size` in local transport parameters.
+    #[must_use]
+    pub fn with_max_datagram_payload(mut self, max_payload: usize) -> Self {
+        self.max_datagram_payload = max_payload;
+        let eff = self.effective_max_datagram_payload();
+        self.local_transport_params.max_datagram_frame_size = Some(eff as u64);
+        if eff + 48 > self.max_datagram_size {
+            self.max_datagram_size = eff + 48;
+        }
+        self
+    }
+
+    /// Effective per-stream sliding buffer capacity honoring the active feature set.
+    #[must_use]
+    pub const fn effective_stream_buf_capacity(&self) -> usize {
+        #[cfg(not(feature = "alloc"))]
+        {
+            if self.stream_buf_capacity < STREAM_BUF_CAP {
+                self.stream_buf_capacity
+            } else {
+                STREAM_BUF_CAP
+            }
+        }
+        #[cfg(feature = "alloc")]
+        {
+            if self.stream_buf_capacity == 0 {
+                STREAM_BUF_CAP
+            } else {
+                self.stream_buf_capacity
+            }
+        }
+    }
+
+    /// Effective concurrent active stream capacity honoring the active feature set.
+    #[must_use]
+    pub const fn effective_max_active_streams(&self) -> usize {
+        #[cfg(not(feature = "alloc"))]
+        {
+            if self.max_active_streams < MAX_ACTIVE_STREAMS {
+                self.max_active_streams
+            } else {
+                MAX_ACTIVE_STREAMS
+            }
+        }
+        #[cfg(feature = "alloc")]
+        {
+            if self.max_active_streams == 0 {
+                MAX_ACTIVE_STREAMS
+            } else {
+                self.max_active_streams
+            }
+        }
+    }
+
+    /// Effective maximum RFC 9221 `DATAGRAM` payload size honoring the active feature set.
+    #[must_use]
+    pub const fn effective_max_datagram_payload(&self) -> usize {
+        #[cfg(not(feature = "alloc"))]
+        {
+            if self.max_datagram_payload < MAX_DATAGRAM_PAYLOAD {
+                self.max_datagram_payload
+            } else {
+                MAX_DATAGRAM_PAYLOAD
+            }
+        }
+        #[cfg(feature = "alloc")]
+        {
+            if self.max_datagram_payload > 65_535 {
+                65_535
+            } else {
+                self.max_datagram_payload
+            }
+        }
     }
 }
 
@@ -215,18 +402,110 @@ pub enum ConnectionEvent {
         /// Transport or application error code.
         error_code: VarInt,
     },
+    /// Peer retired one of our locally-issued Connection IDs (`RETIRE_CONNECTION_ID`).
+    LocalCidRetired {
+        /// Retired sequence number.
+        sequence: u64,
+        /// Retired Connection ID (routers/endpoints should remove this entry from their CID map).
+        cid: ConnectionId,
+    },
+    /// Client received and verified a server `Retry` packet and restarted Initial with the Retry token.
+    RetryReceived,
+    /// Client received a server `VersionNegotiation` packet and switched to `version`.
+    VersionNegotiated(QuicVersion),
+    /// Client received a `NEW_TOKEN` address validation token (retrieve via `Connection::last_new_token`).
+    NewTokenReceived,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct QueuedDatagram {
     pub(super) path_hint: Option<PathId>,
-    pub(super) data: [u8; MAX_DATAGRAM_PAYLOAD],
-    pub(super) len: usize,
+    #[cfg(not(feature = "alloc"))]
+    data: [u8; MAX_DATAGRAM_PAYLOAD],
+    #[cfg(not(feature = "alloc"))]
+    len: usize,
+    #[cfg(feature = "alloc")]
+    data: Vec<u8>,
 }
 
-#[derive(Debug, Clone, Copy)]
+impl QueuedDatagram {
+    pub(super) fn from_slice(path_hint: Option<PathId>, src: &[u8]) -> Self {
+        #[cfg(not(feature = "alloc"))]
+        {
+            let mut data = [0u8; MAX_DATAGRAM_PAYLOAD];
+            let len = src.len().min(MAX_DATAGRAM_PAYLOAD);
+            data[..len].copy_from_slice(&src[..len]);
+            Self {
+                path_hint,
+                data,
+                len,
+            }
+        }
+        #[cfg(feature = "alloc")]
+        {
+            Self {
+                path_hint,
+                data: src.to_vec(),
+            }
+        }
+    }
+
+    #[must_use]
+    pub(super) fn as_slice(&self) -> &[u8] {
+        #[cfg(not(feature = "alloc"))]
+        {
+            &self.data[..self.len]
+        }
+        #[cfg(feature = "alloc")]
+        {
+            &self.data
+        }
+    }
+
+    #[must_use]
+    pub(super) fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct ReceivedDatagram {
     pub(super) path_id: PathId,
-    pub(super) data: [u8; MAX_DATAGRAM_PAYLOAD],
-    pub(super) len: usize,
+    #[cfg(not(feature = "alloc"))]
+    data: [u8; MAX_DATAGRAM_PAYLOAD],
+    #[cfg(not(feature = "alloc"))]
+    len: usize,
+    #[cfg(feature = "alloc")]
+    data: Vec<u8>,
+}
+
+impl ReceivedDatagram {
+    pub(super) fn from_slice(path_id: PathId, src: &[u8]) -> Self {
+        #[cfg(not(feature = "alloc"))]
+        {
+            let mut data = [0u8; MAX_DATAGRAM_PAYLOAD];
+            let len = src.len().min(MAX_DATAGRAM_PAYLOAD);
+            data[..len].copy_from_slice(&src[..len]);
+            Self { path_id, data, len }
+        }
+        #[cfg(feature = "alloc")]
+        {
+            Self {
+                path_id,
+                data: src.to_vec(),
+            }
+        }
+    }
+
+    #[must_use]
+    pub(super) fn as_slice(&self) -> &[u8] {
+        #[cfg(not(feature = "alloc"))]
+        {
+            &self.data[..self.len]
+        }
+        #[cfg(feature = "alloc")]
+        {
+            &self.data
+        }
+    }
 }

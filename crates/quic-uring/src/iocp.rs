@@ -188,7 +188,7 @@ impl<const SLOTS: usize, const SLOT_SIZE: usize> IocpDriver<SLOTS, SLOT_SIZE> {
             ..SocketCapabilities::default()
         };
 
-        let pool_raw = Box::into_raw(Box::new(SlabPool::<SLOTS, SLOT_SIZE>::new()));
+        let pool_raw = Box::into_raw(SlabPool::<SLOTS, SLOT_SIZE>::new_boxed());
         // SAFETY: `Box::into_raw` returns a valid non-null heap pointer.
         let pool = unsafe { NonNull::new_unchecked(pool_raw) };
 

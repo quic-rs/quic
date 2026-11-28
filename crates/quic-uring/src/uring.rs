@@ -1,26 +1,28 @@
 //! Native Linux `io_uring` zero-copy UDP driver backed by a pinned, kernel-registered [`SlabPool`].
 
-use std::cell::UnsafeCell;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
-use std::os::fd::AsRawFd;
-use std::ptr::{self, NonNull};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::ptr::NonNull;
+use std::sync::Arc;
+use std::time::Duration;
 
 use io_uring::{IoUring, opcode, types};
-use quic_buf::{BufId, EcnCodepoint, PacingTime, RxDatagram, SlabPool, TxDatagram};
+use quic_buf::{BufId, EcnCodepoint, PacingTime, SlabPool, TxDatagram};
 
 use crate::udp_opts::{
-    AlignedCmsg, bind_udp_socket, decode_rx_ecn, encode_tx_cmsgs, raw_to_socket_addr,
-    socket_addr_to_raw,
+    bind_udp_socket, decode_rx_cmsgs, encode_tx_cmsgs, raw_to_socket_addr, socket_addr_to_raw,
 };
+use crate::uring_slots::PinnedSlotStates;
 use crate::{
-    IoBackendKind, IoCompletion, IoConfig, IoError, ReceivedPacket, SocketCapabilities,
-    monotonic_now_ns,
+    IoBackendKind, IoCompletion, IoConfig, IoError, IoWaker, SocketCapabilities, monotonic_now_ns,
+    split_gro_payload,
 };
 
 const OP_RECV: u64 = 1;
 const OP_SEND: u64 = 2;
 const OP_CANCEL: u64 = 3;
+const OP_WAKEUP: u64 = 4;
 
 const fn encode_user_data(op: u64, buf: BufId) -> u64 {
     (op << 48) | ((buf.generation() as u64) << 16) | (buf.slot_index() as u64)
@@ -31,82 +33,6 @@ const fn decode_user_data(raw: u64) -> (u64, u16, u16) {
     let generation = ((raw >> 16) & 0xffff) as u16;
     let slot = (raw & 0xffff) as u16;
     (op, slot, generation)
-}
-
-/// Per-slot stable kernel I/O control block so `msghdr`, `iovec`, `sockaddr_storage`, and `cmsg`
-/// pointers remain pinned and unaliased while an `IORING_OP_SENDMSG` / `IORING_OP_RECVMSG` SQE
-/// is in flight inside the kernel.
-struct IoSlotState {
-    msghdr: libc::msghdr,
-    iov: libc::iovec,
-    addr: libc::sockaddr_storage,
-    cmsg: AlignedCmsg,
-}
-
-impl IoSlotState {
-    fn new() -> Self {
-        // SAFETY: `msghdr`, `iovec`, and `sockaddr_storage` are plain C POD structs valid zeroed.
-        unsafe {
-            Self {
-                msghdr: std::mem::zeroed(),
-                iov: std::mem::zeroed(),
-                addr: std::mem::zeroed(),
-                cmsg: AlignedCmsg::zeroed(),
-            }
-        }
-    }
-}
-
-/// Heap-pinned array of per-slot [`IoSlotState`] blocks accessed strictly via per-slot raw
-/// pointers (`NonNull<UnsafeCell<IoSlotState>>`) so:
-/// 1. Accessing slot `i` never materializes `&[IoSlotState]` or `&mut [IoSlotState]` covering
-///    unrelated slots concurrently referenced by the Linux kernel.
-/// 2. Moving the owning [`UringDriver`] (e.g. returning from `bind()` or boxing into
-///    `CompletionDriver::Uring`) never retags the heap allocation via `Box`'s `Unique` provenance.
-struct PinnedSlotStates {
-    ptr: NonNull<UnsafeCell<IoSlotState>>,
-    len: usize,
-}
-
-impl PinnedSlotStates {
-    fn new(len: usize) -> Self {
-        let mut vec = Vec::with_capacity(len);
-        for _ in 0..len {
-            vec.push(UnsafeCell::new(IoSlotState::new()));
-        }
-        let raw_slice: *mut [UnsafeCell<IoSlotState>] = Box::into_raw(vec.into_boxed_slice());
-        // SAFETY: `Box::into_raw` on a boxed slice always produces a non-null data pointer
-        // (aligned dangling pointer if `len == 0`, valid heap allocation otherwise).
-        let ptr = unsafe { NonNull::new_unchecked(raw_slice.cast::<UnsafeCell<IoSlotState>>()) };
-        Self { ptr, len }
-    }
-
-    /// Returns a raw mutable pointer to slot `idx` without forming a slice reference over
-    /// sibling slots.
-    fn slot_ptr(&self, idx: usize) -> Option<*mut IoSlotState> {
-        if idx >= self.len {
-            return None;
-        }
-        // SAFETY: `idx < self.len`, so `add(idx)` stays within the allocated slice and
-        // `UnsafeCell::get` returns a pointer with `SharedReadWrite` provenance to slot `idx`.
-        unsafe { Some((*self.ptr.as_ptr().add(idx)).get()) }
-    }
-
-    /// Reclaims the heap allocation.
-    ///
-    /// # Safety
-    ///
-    /// Must be called at most once, and only after all in-flight kernel `io_uring` operations
-    /// referencing any slot in this allocation have been reaped.
-    unsafe fn dealloc(&mut self) {
-        let slice_ptr = ptr::slice_from_raw_parts_mut(self.ptr.as_ptr(), self.len);
-        // SAFETY: Reconstructs the exact `Box<[UnsafeCell<IoSlotState>]>` created in `Self::new`,
-        // and caller guarantees no live kernel or CPU pointers remain into any element.
-        unsafe {
-            drop(Box::from_raw(slice_ptr));
-        }
-        self.len = 0;
-    }
 }
 
 /// Native Linux `io_uring` zero-copy completion driver owning a pinned [`SlabPool`] registered
@@ -126,6 +52,9 @@ pub struct UringDriver<const SLOTS: usize, const SLOT_SIZE: usize> {
     rx_target_depth: usize,
     rx_in_flight: usize,
     tx_in_flight: usize,
+    wakeup_fd: Option<Arc<OwnedFd>>,
+    wakeup_poll_armed: bool,
+    woken: bool,
 }
 
 impl<const SLOTS: usize, const SLOT_SIZE: usize> std::fmt::Debug for UringDriver<SLOTS, SLOT_SIZE> {
@@ -160,7 +89,7 @@ impl<const SLOTS: usize, const SLOT_SIZE: usize> UringDriver<SLOTS, SLOT_SIZE> {
         let (socket, mut caps) = bind_udp_socket(config)?;
         let local_addr = socket.local_addr()?;
 
-        let pool_raw = Box::into_raw(Box::new(SlabPool::<SLOTS, SLOT_SIZE>::new()));
+        let pool_raw = Box::into_raw(SlabPool::<SLOTS, SLOT_SIZE>::new_boxed());
         // SAFETY: `Box::into_raw` returns a valid, aligned, non-null heap pointer.
         let pool = unsafe { NonNull::new_unchecked(pool_raw) };
 
@@ -182,6 +111,10 @@ impl<const SLOTS: usize, const SLOT_SIZE: usize> UringDriver<SLOTS, SLOT_SIZE> {
         if unsafe { ring.submitter().register_buffers(&iovecs) }.is_ok() {
             caps.registered_buffers = true;
         }
+        let mut probe = io_uring::Probe::new();
+        if ring.submitter().register_probe(&mut probe).is_ok() {
+            caps.recvmsg_multishot = probe.is_supported(opcode::RecvMsgMulti::CODE);
+        }
         caps.backend = Some(IoBackendKind::LinuxIoUring);
 
         let slot_states = PinnedSlotStates::new(SLOTS);
@@ -199,6 +132,9 @@ impl<const SLOTS: usize, const SLOT_SIZE: usize> UringDriver<SLOTS, SLOT_SIZE> {
             rx_target_depth,
             rx_in_flight: 0,
             tx_in_flight: 0,
+            wakeup_fd: None,
+            wakeup_poll_armed: false,
+            woken: false,
         };
         driver.replenish_rx()?;
         let _ = driver.ring.submit()?;
@@ -351,6 +287,68 @@ impl<const SLOTS: usize, const SLOT_SIZE: usize> UringDriver<SLOTS, SLOT_SIZE> {
         Ok(())
     }
 
+    /// Returns a thread-safe `eventfd`-backed [`IoWaker`] that interrupts blocking `io_uring`
+    /// waits via `IORING_OP_POLL_ADD`.
+    pub fn waker(&mut self) -> IoWaker {
+        if let Some(fd) = &self.wakeup_fd {
+            return IoWaker::from_eventfd(Arc::clone(fd));
+        }
+        // SAFETY: `eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)` creates an isolated kernel event counter.
+        let raw_fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if raw_fd < 0 {
+            return IoWaker::noop();
+        }
+        // SAFETY: `raw_fd >= 0` is a freshly created owned file descriptor from `eventfd(2)`.
+        let owned = Arc::new(unsafe { OwnedFd::from_raw_fd(raw_fd) });
+        self.wakeup_fd = Some(Arc::clone(&owned));
+        self.arm_wakeup_poll();
+        IoWaker::from_eventfd(owned)
+    }
+
+    /// Returns `true` if an `eventfd` wakeup handle has been initialized on this driver.
+    #[must_use]
+    pub const fn has_waker(&self) -> bool {
+        self.wakeup_fd.is_some()
+    }
+
+    /// Returns and clears whether an `OP_WAKEUP` completion was harvested since the last check.
+    pub fn take_woken(&mut self) -> bool {
+        std::mem::replace(&mut self.woken, false)
+    }
+
+    fn arm_wakeup_poll(&mut self) {
+        if self.wakeup_poll_armed {
+            return;
+        }
+        let Some(fd) = &self.wakeup_fd else {
+            return;
+        };
+        let sqe = opcode::PollAdd::new(types::Fd(fd.as_raw_fd()), libc::POLLIN as u32)
+            .build()
+            .user_data(OP_WAKEUP << 48);
+        // SAFETY: `PollAdd` references no user memory pointers; `wakeup_fd` stays alive until
+        // after `ring` drops (struct field drop order) and is canceled in `Drop`.
+        let push_ok = unsafe { self.ring.submission().push(&sqe) }.is_ok()
+            || (self.ring.submit().is_ok() && unsafe { self.ring.submission().push(&sqe) }.is_ok());
+        if push_ok {
+            self.wakeup_poll_armed = true;
+        }
+    }
+
+    fn drain_wakeup_fd(&self) {
+        if let Some(fd) = &self.wakeup_fd {
+            let mut val = 0u64;
+            // SAFETY: `fd` is a valid non-blocking `eventfd` and `val` is an 8-byte buffer.
+            let _ = unsafe {
+                libc::read(
+                    fd.as_raw_fd(),
+                    (&raw mut val).cast::<libc::c_void>(),
+                    size_of::<u64>(),
+                )
+            };
+        }
+    }
+
     /// Submits queued SQEs (optionally waiting for `wait_min` completions), harvests all ready
     /// CQEs into `out`, releases completed TX `BufId`s, and replenishes RX slots.
     ///
@@ -362,10 +360,52 @@ impl<const SLOTS: usize, const SLOT_SIZE: usize> UringDriver<SLOTS, SLOT_SIZE> {
         wait_min: usize,
         out: &mut Vec<IoCompletion>,
     ) -> Result<usize, IoError> {
+        self.poll_completions_timeout(wait_min, None, out)
+    }
+
+    /// Submits queued SQEs and optionally blocks up to `timeout` waiting for `wait_min`
+    /// completions (including UDP RX/TX and `eventfd` `IORING_OP_POLL_ADD` wakeups).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IoError`] on fatal ring submission failure.
+    pub fn poll_completions_timeout(
+        &mut self,
+        wait_min: usize,
+        timeout: Option<Duration>,
+        out: &mut Vec<IoCompletion>,
+    ) -> Result<usize, IoError> {
+        // Arm `OP_WAKEUP` BEFORE replenishing RX slots so RX refills can never starve the single
+        // SQE needed for `eventfd` wakeup, and never enter a blocking wait if a waker is active
+        // yet `OP_WAKEUP` failed to arm (prevents uninterruptible wait / deadlock).
+        self.arm_wakeup_poll();
         self.replenish_rx()?;
-        let in_flight = self.rx_in_flight + self.tx_in_flight;
-        if wait_min > 0 && in_flight > 0 {
-            self.ring.submit_and_wait(wait_min.min(in_flight))?;
+        let in_flight = self.rx_in_flight + self.tx_in_flight + usize::from(self.wakeup_poll_armed);
+        let can_block = !self.has_waker() || self.wakeup_poll_armed;
+        if wait_min > 0 && in_flight > 0 && can_block {
+            let want = wait_min.min(in_flight);
+            if let Some(dur) = timeout {
+                if self.ring.params().is_feature_ext_arg() {
+                    let ts = types::Timespec::from(dur);
+                    let args = types::SubmitArgs::new().timespec(&ts);
+                    match self.ring.submitter().submit_with_args(want, &args) {
+                        Ok(_) => {}
+                        Err(e) if matches!(e.raw_os_error(), Some(libc::ETIME | libc::EINTR)) => {}
+                        Err(e) => return Err(IoError::Os(e)),
+                    }
+                } else {
+                    self.ring.submit()?;
+                    if self.ring.completion().is_empty() {
+                        std::thread::sleep(dur.min(Duration::from_micros(200)));
+                    }
+                }
+            } else {
+                match self.ring.submit_and_wait(want) {
+                    Ok(_) => {}
+                    Err(e) if e.raw_os_error() == Some(libc::EINTR) => {}
+                    Err(e) => return Err(IoError::Os(e)),
+                }
+            }
         } else {
             self.ring.submit()?;
         }
@@ -383,6 +423,12 @@ impl<const SLOTS: usize, const SLOT_SIZE: usize> UringDriver<SLOTS, SLOT_SIZE> {
 
         for (user_data, res) in cqes {
             let (op, slot_idx, expected_gen) = decode_user_data(user_data);
+            if op == OP_WAKEUP {
+                self.wakeup_poll_armed = false;
+                self.drain_wakeup_fd();
+                self.woken = true;
+                continue;
+            }
             if op != OP_SEND && op != OP_RECV {
                 continue;
             }
@@ -422,25 +468,22 @@ impl<const SLOTS: usize, const SLOT_SIZE: usize> UringDriver<SLOTS, SLOT_SIZE> {
                         // SAFETY: The kernel has posted the CQE for `slot_idx` and `in_flight`
                         // is now `None`, so this single slot's `IoSlotState` is exclusively owned
                         // by the CPU and no sibling slots are touched.
-                        let (peer_opt, ecn) = unsafe {
+                        let (peer_opt, meta) = unsafe {
                             let peer_opt = raw_to_socket_addr(&(*st_ptr).addr);
-                            let ecn = decode_rx_ecn(&(*st_ptr).msghdr);
-                            (peer_opt, ecn)
+                            let meta = decode_rx_cmsgs(&(*st_ptr).msghdr);
+                            (peer_opt, meta)
                         };
-                        if self.pool().set_slot_range(buf, 0, n).is_ok()
-                            && let Some(peer) = peer_opt
-                        {
-                            out.push(IoCompletion::Rx(ReceivedPacket {
-                                datagram: RxDatagram {
-                                    buf,
-                                    len: n as u16,
-                                    path_id: 0,
-                                    rx_time: now,
-                                    ecn,
-                                },
+                        if let Some(peer) = peer_opt {
+                            count += split_gro_payload(
+                                self.pool(),
+                                buf,
+                                n,
+                                meta.gro_segment_size,
                                 peer,
-                            }));
-                            count += 1;
+                                now,
+                                meta.ecn,
+                                out,
+                            );
                         } else {
                             let _ = self.pool().release(buf);
                         }
@@ -527,7 +570,7 @@ impl<const SLOTS: usize, const SLOT_SIZE: usize> Drop for UringDriver<SLOTS, SLO
         // submitted operation before `slot_states` and `pool` are freed.
         let _ = self.ring.submit();
 
-        if self.rx_in_flight + self.tx_in_flight > 0 {
+        if self.rx_in_flight + self.tx_in_flight + usize::from(self.wakeup_poll_armed) > 0 {
             let cancel = opcode::AsyncCancel2::new(types::CancelBuilder::any())
                 .build()
                 .user_data(OP_CANCEL << 48);
@@ -539,10 +582,12 @@ impl<const SLOTS: usize, const SLOT_SIZE: usize> Drop for UringDriver<SLOTS, SLO
             }
             let _ = self.ring.submit();
 
-            // Reap all in-flight RX/TX CQEs using CPU-only `self.in_flight` so the kernel
-            // holds zero pointers into `slot_states` or `pool` before they are freed.
+            // Reap all in-flight RX/TX/wakeup CQEs using CPU-only state so the kernel holds zero
+            // pointers into `slot_states` or `pool` before they are freed.
             let mut spins = 0usize;
-            while self.rx_in_flight + self.tx_in_flight > 0 && spins < 64 {
+            while self.rx_in_flight + self.tx_in_flight + usize::from(self.wakeup_poll_armed) > 0
+                && spins < 64
+            {
                 spins += 1;
                 if self.ring.submit_and_wait(1).is_err() {
                     break;
@@ -552,6 +597,10 @@ impl<const SLOTS: usize, const SLOT_SIZE: usize> Drop for UringDriver<SLOTS, SLO
                 let mut cq = self.ring.completion();
                 for cqe in &mut cq {
                     let (op, slot_idx, expected_gen) = decode_user_data(cqe.user_data());
+                    if op == OP_WAKEUP {
+                        self.wakeup_poll_armed = false;
+                        continue;
+                    }
                     if (op == OP_SEND || op == OP_RECV)
                         && let Some(slot) = self.in_flight.get_mut(usize::from(slot_idx))
                         && let Some(buf) = *slot
@@ -583,73 +632,6 @@ impl<const SLOTS: usize, const SLOT_SIZE: usize> Drop for UringDriver<SLOTS, SLO
                 self.slot_states.dealloc();
                 drop(Box::from_raw(self.pool.as_ptr()));
             }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pinned_slot_states_provide_disjoint_raw_pointers_without_slice_aliasing() {
-        let mut states = PinnedSlotStates::new(4);
-        assert!(states.slot_ptr(4).is_none());
-
-        let p0 = states.slot_ptr(0).expect("slot 0");
-        let p1 = states.slot_ptr(1).expect("slot 1");
-        assert_ne!(p0, p1);
-
-        // Simulate slot 0 in flight (kernel holding `&raw const (*p0).msghdr` and a registered
-        // `SlabPool` buffer pointer) while slot 1 is prepared independently through `p1` (including
-        // `encode_tx_cmsgs(&mut (*p1).cmsg, ...)` and `&SlabPool` `view_mut`) without ever forming
-        // `&mut [IoSlotState]` or `&mut SlabPool`.
-        let pool_raw = Box::into_raw(Box::new(SlabPool::<4, 64>::new()));
-        // SAFETY: `Box::into_raw` returns a valid, aligned, non-null heap pointer.
-        let pool = unsafe { NonNull::new_unchecked(pool_raw) };
-        // SAFETY: `pool` is valid until reclaimed at the end of this test; accessed via `&SlabPool`.
-        let pool_ref = unsafe { pool.as_ref() };
-        let b0 = pool_ref.alloc().expect("alloc b0");
-        let b1 = pool_ref.alloc().expect("alloc b1");
-        let rx_ptr_0 = pool_ref
-            .slot_ptr(usize::from(b0.slot_index()))
-            .expect("slot 0 ptr");
-
-        // SAFETY: `p0` and `p1` point to distinct, heap-pinned `IoSlotState` elements, and
-        // `rx_ptr_0` points to slot 0 while `view_mut(b1)` touches only slot 1.
-        unsafe {
-            (*p0).iov = libc::iovec {
-                iov_base: rx_ptr_0.cast::<libc::c_void>(),
-                iov_len: 64,
-            };
-            (*p0).msghdr.msg_iov = &raw mut (*p0).iov;
-            (*p0).msghdr.msg_iovlen = 1;
-            let kernel_msghdr_ptr: *const libc::msghdr = &raw const (*p0).msghdr;
-
-            // Prepare sibling TX slot 1 via `SlabPool` + `PinnedSlotStates`.
-            {
-                let mut v1 = pool_ref.view_mut(b1).expect("view b1");
-                v1.append(b"tx-slot-1").expect("append b1");
-                // Concurrent kernel write into in-flight RX slot 0 while CPU holds `v1`!
-                ptr::copy_nonoverlapping(b"rx-0".as_ptr(), rx_ptr_0, 4);
-            }
-            let (tx_ptr_1, tx_len_1) = pool_ref.slot_active_ptr(b1).expect("active b1");
-            (*p1).iov = libc::iovec {
-                iov_base: tx_ptr_1.cast::<libc::c_void>(),
-                iov_len: tx_len_1,
-            };
-            let cmsg_len = encode_tx_cmsgs(&mut (*p1).cmsg, None, None, EcnCodepoint::Ect0, true);
-            (*p1).msghdr.msg_iov = &raw mut (*p1).iov;
-            (*p1).msghdr.msg_iovlen = 1;
-            (*p1).msghdr.msg_control = (&raw mut (*p1).cmsg).cast::<libc::c_void>();
-            (*p1).msghdr.msg_controllen = cmsg_len;
-
-            // `kernel_msghdr_ptr` and slot 0 payload remain valid and unaliased after sibling ops.
-            assert_eq!((*kernel_msghdr_ptr).msg_iovlen, 1);
-            assert_eq!(std::slice::from_raw_parts(rx_ptr_0, 4), b"rx-0");
-
-            states.dealloc();
-            drop(Box::from_raw(pool.as_ptr()));
         }
     }
 }

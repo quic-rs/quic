@@ -4,7 +4,7 @@ use quic_buf::{EcnCodepoint, InstantNs, SlabPool, TxDatagram};
 
 use crate::cc::CongestionController;
 use crate::connection::space::{SentFrameTag, SentPacketFrames};
-use crate::connection::{Connection, CryptoLevel, MAX_DATAGRAM_PAYLOAD};
+use crate::connection::{Connection, CryptoLevel};
 use crate::error::CoreError;
 use crate::frame::Frame;
 use crate::multipath::{PathId, PathState};
@@ -14,7 +14,7 @@ use crate::state::{ConnectionState, Role};
 use crate::varint::{BufWriter, VarInt};
 
 /// Maximum plaintext buffer assembled for a single outgoing QUIC packet.
-pub(super) const MAX_PACKET_PLAINTEXT: usize = MAX_DATAGRAM_PAYLOAD + 128;
+pub(super) const MAX_PACKET_PLAINTEXT: usize = 1500;
 
 impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MAX_INFLIGHT> {
     /// Selects a non-abandoned fallback path for control/ACK/PTO packets when `select_tx_path`
@@ -113,7 +113,197 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
             return self.poll_app_tx(pool, now);
         }
 
+        if matches!(self.config.role, Role::Client) && self.zero_rtt_keys.is_some() {
+            return self.poll_zero_rtt_tx(pool, now);
+        }
+
         Ok(None)
+    }
+
+    fn poll_zero_rtt_tx<const SLOTS: usize, const SLOT_SIZE: usize>(
+        &mut self,
+        pool: &SlabPool<SLOTS, SLOT_SIZE>,
+        now: InstantNs,
+    ) -> Result<Option<TxDatagram>, CoreError> {
+        let target_path = PathId::PRIMARY;
+        let _ = self.ensure_app_space(target_path);
+        if self
+            .app_space(target_path)
+            .is_none_or(|sp| sp.sent.is_full())
+        {
+            return Ok(None);
+        }
+        let max_payload = self
+            .config
+            .max_datagram_size
+            .min(SLOT_SIZE)
+            .saturating_sub(64)
+            .min(MAX_PACKET_PLAINTEXT);
+        let mut payload = [0u8; MAX_PACKET_PLAINTEXT];
+        let pn = self.app_space(target_path).map_or(0, |sp| sp.next_pn);
+        let mut tags = SentPacketFrames::new(pn);
+        let mut w = BufWriter::new(&mut payload[..max_payload]);
+        let mut sent_any = false;
+
+        let local_role = self.config.role;
+        for slot in &mut self.streams {
+            let Some(st) = slot else {
+                continue;
+            };
+            if !st.can_local_send(local_role) {
+                continue;
+            }
+            let conn_remaining = self.peer_max_data.saturating_sub(self.tx_data_sent);
+            let effective_peer_limit = st
+                .peer_max_data
+                .min(st.send.send_offset().saturating_add(conn_remaining));
+            let max_chunk = w.remaining().saturating_sub(24).min(1200);
+            if max_chunk == 0 || !st.send.has_pending(effective_peer_limit) {
+                continue;
+            }
+            let mut chunk = [0u8; 1200];
+            let prev_send_offset = st.send.send_offset();
+            if let Some((offset, len, fin)) =
+                st.send
+                    .next_chunk(max_chunk, effective_peer_limit, &mut chunk)
+            {
+                let fresh_end = offset.saturating_add(len as u64);
+                if fresh_end > prev_send_offset {
+                    self.tx_data_sent = self
+                        .tx_data_sent
+                        .saturating_add(fresh_end - prev_send_offset);
+                }
+                Frame::Stream {
+                    stream_id: st.id,
+                    offset,
+                    fin,
+                    data: &chunk[..len],
+                }
+                .encode(&mut w)?;
+                tags.push(SentFrameTag::Stream {
+                    stream_id: st.id,
+                    offset,
+                    len: len as u16,
+                    fin,
+                });
+                sent_any = true;
+                break;
+            }
+        }
+
+        if !sent_any && let Some(dg) = self.datagram_queue.pop() {
+            if w.remaining() >= dg.len() + 4 {
+                Frame::Datagram {
+                    data: dg.as_slice(),
+                }
+                .encode(&mut w)?;
+                sent_any = true;
+            } else {
+                let _ = self.datagram_queue.push(dg);
+            }
+        }
+
+        if !sent_any {
+            return Ok(None);
+        }
+
+        let len = w.written();
+        let largest_acked = self
+            .app_space(target_path)
+            .and_then(|sp| sp.sent.largest_acked());
+        let pn_len = encoded_pn_len(pn, largest_acked);
+        tags.packet_number = pn;
+
+        let buf_id = pool.alloc()?;
+        let write_result = (|| -> Result<usize, CoreError> {
+            let mut view = pool.view_mut(buf_id)?;
+            let cap = self.config.max_datagram_size.min(SLOT_SIZE);
+            let out = view.extend_tail(cap)?;
+            let keys = self
+                .zero_rtt_keys
+                .as_ref()
+                .ok_or(CoreError::KeysUnavailable)?;
+            let written = seal_long_packet(
+                out,
+                self.config.version,
+                LongPacketType::ZeroRtt,
+                self.config.remote_cid,
+                self.config.local_cid,
+                &[],
+                pn,
+                pn_len,
+                &payload[..len],
+                0,
+                keys,
+            )?;
+            view.truncate(written);
+            Ok(written)
+        })();
+
+        let written = match write_result {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = pool.release(buf_id);
+                return Err(e);
+            }
+        };
+
+        let (tx_time, delivered_at_send, delivered_time_at_send) =
+            if let Some(p) = self.paths.get_mut(target_path) {
+                let d_bytes = p.cc.delivered_bytes();
+                let d_time = p.cc.delivered_time();
+                let pacing = Some(p.cc.schedule_tx_time(now, written as u64));
+                p.cc.on_packet_sent(now, written as u64);
+                p.bytes_in_flight = p.bytes_in_flight.saturating_add(written as u64);
+                p.stats.tx_packets += 1;
+                p.stats.tx_bytes = p.stats.tx_bytes.saturating_add(written as u64);
+                (pacing, d_bytes, d_time)
+            } else {
+                (None, 0, now)
+            };
+
+        if let Some(sp) = self.app_space_mut(target_path) {
+            sp.next_pn = pn.saturating_add(1);
+            if sp
+                .sent
+                .on_packet_sent(SentPacket {
+                    packet_number: pn,
+                    path_id: target_path,
+                    sent_time: now,
+                    sent_bytes: written as u32,
+                    ack_eliciting: true,
+                    delivered_at_send,
+                    delivered_time_at_send,
+                })
+                .is_ok()
+            {
+                if !tags.is_empty() {
+                    sp.frames.insert(tags);
+                }
+            } else if let Some(p) = self.paths.get_mut(target_path) {
+                p.bytes_in_flight = p.bytes_in_flight.saturating_sub(written as u64);
+            }
+        }
+        self.zero_rtt_max_pn = Some(self.zero_rtt_max_pn.map_or(pn, |m| m.max(pn)));
+        self.metrics.packets_sent = self.metrics.packets_sent.saturating_add(1);
+        self.metrics.bytes_sent = self.metrics.bytes_sent.saturating_add(written as u64);
+        self.metrics.zero_rtt_packets_sent = self.metrics.zero_rtt_packets_sent.saturating_add(1);
+        self.record_qlog(crate::qlog::QlogEvent::PacketSent {
+            time: now,
+            space: PacketNumberSpace::ApplicationData,
+            path_id: target_path,
+            pn,
+            bytes: written as u16,
+            is_zero_rtt: true,
+        });
+
+        Ok(Some(TxDatagram {
+            buf: buf_id,
+            len: written as u16,
+            path_id: target_path.as_u32(),
+            tx_time,
+            ecn: EcnCodepoint::Ect0,
+        }))
     }
 
     fn poll_initial_tx<const SLOTS: usize, const SLOT_SIZE: usize>(
@@ -293,24 +483,33 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
         &mut self,
         w: &mut BufWriter<'_>,
     ) -> Result<(), CoreError> {
+        let mut scratch = [0u8; 192];
         for slot in &mut self.app_spaces {
             let Some(sp) = slot else {
                 continue;
             };
-            if !sp.rx_acks.ack_needed || w.remaining() < 32 {
+            if !sp.rx_acks.ack_needed {
                 continue;
             }
             if let Some(ack) = sp.rx_acks.build_ack() {
-                if sp.path_id == PathId::PRIMARY {
-                    Frame::Ack(ack).encode(w)?;
+                let mut sw = BufWriter::new(&mut scratch);
+                let encode_res = if sp.path_id == PathId::PRIMARY {
+                    Frame::Ack(ack).encode(&mut sw)
                 } else {
                     Frame::PathAck {
                         path_id: VarInt::from(sp.path_id.as_u32()),
                         ack,
                     }
-                    .encode(w)?;
+                    .encode(&mut sw)
+                };
+                if encode_res.is_ok() {
+                    let encoded_len = sw.written();
+                    if encoded_len <= w.remaining() {
+                        w.write_bytes(&scratch[..encoded_len])?;
+                        sp.rx_acks.ack_needed = false;
+                        self.ack_freq.on_ack_sent();
+                    }
                 }
-                sp.rx_acks.ack_needed = false;
             }
         }
         Ok(())
@@ -349,7 +548,11 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
         let buf_id = pool.alloc()?;
         let write_result = (|| -> Result<usize, CoreError> {
             let mut view = pool.view_mut(buf_id)?;
-            let cap = self.config.max_datagram_size.min(SLOT_SIZE);
+            let cap = self
+                .config
+                .max_datagram_size
+                .max(plaintext.len() + 48)
+                .min(SLOT_SIZE);
             let out = view.extend_tail(cap)?;
 
             let written = match space {
@@ -368,7 +571,7 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                         LongPacketType::Initial,
                         self.config.remote_cid,
                         self.config.local_cid,
-                        &[],
+                        &self.config.initial_token[..usize::from(self.config.initial_token_len)],
                         pn,
                         pn_len,
                         plaintext,
@@ -477,6 +680,17 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                 }
             }
         }
+
+        self.metrics.packets_sent = self.metrics.packets_sent.saturating_add(1);
+        self.metrics.bytes_sent = self.metrics.bytes_sent.saturating_add(written as u64);
+        self.record_qlog(crate::qlog::QlogEvent::PacketSent {
+            time: now,
+            space,
+            path_id,
+            pn,
+            bytes: written as u16,
+            is_zero_rtt: false,
+        });
 
         Ok(TxDatagram {
             buf: buf_id,
