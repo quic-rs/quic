@@ -624,3 +624,168 @@ fn uring_so_txtime_paced_send_executes_without_error_on_loopback() {
     assert!(tx_completed, "paced TX completion must arrive");
     assert_eq!(rx_payload.as_deref(), Some(b"paced-edt".as_slice()));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn uring_pbuf_ring_multishot_zero_copy_burst_gso_ipv6_and_clean_drop() {
+    use std::net::Ipv6Addr;
+
+    use quic_buf::{EcnCodepoint, TxDatagram};
+    use quic_uring::{IoError, UringDriver};
+
+    // 1. IPv4 PBUF_RING + RecvMsgMulti burst > rx_ring_depth (verifies ring refill & re-arm)
+    //    plus UDP_GSO -> RecvMsgMulti delivery.
+    let v4_loop = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let mut rx_cfg = IoConfig::new(v4_loop);
+    rx_cfg.rx_ring_depth = 4;
+    rx_cfg.ring_entries = 64;
+
+    let mut rx_drv = match UringDriver::<32, 2048>::bind(rx_cfg) {
+        Ok(d) => d,
+        Err(IoError::Os(e)) if matches!(e.raw_os_error(), Some(1 | 13 | 38)) => return,
+        Err(e) => panic!("bind pbuf_ring rx: {e}"),
+    };
+    let mut tx_drv = UringDriver::<32, 2048>::bind(IoConfig::new(v4_loop)).expect("bind tx");
+
+    assert!(
+        rx_drv.capabilities().recvmsg_multishot,
+        "expected RecvMsgMulti probe on modern Linux"
+    );
+    assert!(
+        rx_drv.capabilities().pbuf_ring,
+        "expected IORING_REGISTER_PBUF_RING active for SLOT_SIZE=2048"
+    );
+
+    // Send 12 packets (> rx_ring_depth=4) so the provided buffer ring refills across multiple batches.
+    let mut out = Vec::new();
+    let mut received_seqs = Vec::new();
+    for seq in 0..12u8 {
+        let buf = tx_drv.pool().alloc().expect("alloc");
+        let payload = [seq; 128];
+        {
+            let mut v = tx_drv.pool().view_mut(buf).expect("view_mut");
+            v.append(&payload).expect("append");
+        }
+        tx_drv
+            .submit_send(
+                TxDatagram {
+                    buf,
+                    len: 128,
+                    path_id: 0,
+                    tx_time: None,
+                    ecn: EcnCodepoint::Ect0,
+                },
+                rx_drv.local_addr(),
+            )
+            .expect("submit_send");
+        out.clear();
+        let _ = tx_drv.poll_completions(1, &mut out);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while received_seqs.len() <= usize::from(seq) && Instant::now() < deadline {
+            out.clear();
+            let _ = rx_drv.poll_completions(0, &mut out);
+            for ev in out.drain(..) {
+                if let IoCompletion::Rx(pkt) = ev {
+                    assert_eq!(pkt.peer.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+                    {
+                        let view = rx_drv.pool().view(pkt.datagram.buf).expect("view");
+                        assert_eq!(view.len(), 128);
+                        received_seqs.push(view[0]);
+                    }
+                    rx_drv.pool().release(pkt.datagram.buf).expect("release");
+                }
+            }
+            if received_seqs.len() <= usize::from(seq) {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        }
+    }
+    assert_eq!(received_seqs, (0..12u8).collect::<Vec<_>>());
+
+    // Coalesced UDP_GSO -> RecvMsgMulti delivery.
+    if tx_drv.capabilities().udp_gso {
+        let gso_buf = tx_drv.pool().alloc().expect("alloc gso");
+        {
+            let mut v = tx_drv.pool().view_mut(gso_buf).expect("view gso");
+            let dst = v.extend_tail(192).expect("extend 192");
+            dst[0..64].fill(0xa1);
+            dst[64..128].fill(0xb2);
+            dst[128..192].fill(0xc3);
+        }
+        tx_drv
+            .submit_send_gso(
+                gso_buf,
+                192,
+                64,
+                rx_drv.local_addr(),
+                None,
+                EcnCodepoint::NotEct,
+            )
+            .expect("submit_send_gso");
+        let mut gso_bytes = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while gso_bytes < 192 && Instant::now() < deadline {
+            out.clear();
+            let _ = tx_drv.poll_completions(0, &mut out);
+            out.clear();
+            let _ = rx_drv.poll_completions(0, &mut out);
+            for ev in out.drain(..) {
+                if let IoCompletion::Rx(pkt) = ev {
+                    gso_bytes += usize::from(pkt.datagram.len);
+                    let _ = rx_drv.pool().release(pkt.datagram.buf);
+                }
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        assert_eq!(gso_bytes, 192);
+    }
+
+    drop(tx_drv);
+    drop(rx_drv);
+
+    // 2. IPv6 [::1] PBUF_RING + RecvMsgMulti verification.
+    let v6_loop = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0);
+    if let Ok(mut rx6) = UringDriver::<16, 2048>::bind(IoConfig::new(v6_loop)) {
+        let mut tx6 = UringDriver::<16, 2048>::bind(IoConfig::new(v6_loop)).expect("bind tx6");
+        assert!(rx6.capabilities().pbuf_ring);
+        let buf = tx6.pool().alloc().expect("alloc v6");
+        {
+            let mut v = tx6.pool().view_mut(buf).expect("view_mut v6");
+            v.append(b"pbuf-v6-ok").expect("append v6");
+        }
+        tx6.submit_send(
+            TxDatagram {
+                buf,
+                len: 10,
+                path_id: 0,
+                tx_time: None,
+                ecn: EcnCodepoint::NotEct,
+            },
+            rx6.local_addr(),
+        )
+        .expect("submit_send v6");
+
+        let mut got_v6 = None;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while got_v6.is_none() && Instant::now() < deadline {
+            out.clear();
+            let _ = tx6.poll_completions(0, &mut out);
+            out.clear();
+            let _ = rx6.poll_completions(0, &mut out);
+            for ev in out.drain(..) {
+                if let IoCompletion::Rx(pkt) = ev {
+                    assert_eq!(pkt.peer.ip(), IpAddr::V6(Ipv6Addr::LOCALHOST));
+                    {
+                        let view = rx6.pool().view(pkt.datagram.buf).expect("view v6");
+                        got_v6 = Some(view.to_vec());
+                    }
+                    let _ = rx6.pool().release(pkt.datagram.buf);
+                }
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        assert_eq!(got_v6.as_deref(), Some(b"pbuf-v6-ok".as_slice()));
+        drop(tx6);
+        drop(rx6);
+    }
+}

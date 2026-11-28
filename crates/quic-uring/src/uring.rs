@@ -10,6 +10,7 @@ use std::time::Duration;
 use io_uring::{IoUring, opcode, types};
 use quic_buf::{BufId, EcnCodepoint, PacingTime, SlabPool, TxDatagram};
 
+use crate::pbuf_ring::{MIN_PBUF_SLOT_SIZE, OP_RECV_MULTI, PBUF_BGID, PbufRxState};
 use crate::udp_opts::{
     bind_udp_socket, decode_rx_cmsgs, encode_tx_cmsgs, raw_to_socket_addr, socket_addr_to_raw,
 };
@@ -55,6 +56,7 @@ pub struct UringDriver<const SLOTS: usize, const SLOT_SIZE: usize> {
     wakeup_fd: Option<Arc<OwnedFd>>,
     wakeup_poll_armed: bool,
     woken: bool,
+    pbuf_rx: Option<PbufRxState>,
 }
 
 impl<const SLOTS: usize, const SLOT_SIZE: usize> std::fmt::Debug for UringDriver<SLOTS, SLOT_SIZE> {
@@ -115,6 +117,15 @@ impl<const SLOTS: usize, const SLOT_SIZE: usize> UringDriver<SLOTS, SLOT_SIZE> {
         if ring.submitter().register_probe(&mut probe).is_ok() {
             caps.recvmsg_multishot = probe.is_supported(opcode::RecvMsgMulti::CODE);
         }
+        let pbuf_rx = if caps.recvmsg_multishot && SLOT_SIZE >= MIN_PBUF_SLOT_SIZE {
+            let state = PbufRxState::try_register(&ring, SLOTS);
+            if state.is_some() {
+                caps.pbuf_ring = true;
+            }
+            state
+        } else {
+            None
+        };
         caps.backend = Some(IoBackendKind::LinuxIoUring);
 
         let slot_states = PinnedSlotStates::new(SLOTS);
@@ -135,6 +146,7 @@ impl<const SLOTS: usize, const SLOT_SIZE: usize> UringDriver<SLOTS, SLOT_SIZE> {
             wakeup_fd: None,
             wakeup_poll_armed: false,
             woken: false,
+            pbuf_rx,
         };
         driver.replenish_rx()?;
         let _ = driver.ring.submit()?;
@@ -380,7 +392,11 @@ impl<const SLOTS: usize, const SLOT_SIZE: usize> UringDriver<SLOTS, SLOT_SIZE> {
         // yet `OP_WAKEUP` failed to arm (prevents uninterruptible wait / deadlock).
         self.arm_wakeup_poll();
         self.replenish_rx()?;
-        let in_flight = self.rx_in_flight + self.tx_in_flight + usize::from(self.wakeup_poll_armed);
+        let pending_rx_sqes = self
+            .pbuf_rx
+            .as_ref()
+            .map_or(self.rx_in_flight, |p| usize::from(p.is_armed()));
+        let in_flight = pending_rx_sqes + self.tx_in_flight + usize::from(self.wakeup_poll_armed);
         let can_block = !self.has_waker() || self.wakeup_poll_armed;
         if wait_min > 0 && in_flight > 0 && can_block {
             let want = wait_min.min(in_flight);
@@ -417,16 +433,31 @@ impl<const SLOTS: usize, const SLOT_SIZE: usize> UringDriver<SLOTS, SLOT_SIZE> {
         {
             let mut cq = self.ring.completion();
             for cqe in &mut cq {
-                cqes.push((cqe.user_data(), cqe.result()));
+                cqes.push((cqe.user_data(), cqe.result(), cqe.flags()));
             }
         }
 
-        for (user_data, res) in cqes {
+        for (user_data, res, flags) in cqes {
             let (op, slot_idx, expected_gen) = decode_user_data(user_data);
             if op == OP_WAKEUP {
                 self.wakeup_poll_armed = false;
                 self.drain_wakeup_fd();
                 self.woken = true;
+                continue;
+            }
+            if op == OP_RECV_MULTI {
+                if let Some(pbuf) = self.pbuf_rx.as_mut() {
+                    // SAFETY: `self.pool` stays valid and unmoved for the lifetime of `self`.
+                    let pool_ref = unsafe { self.pool.as_ref() };
+                    count += pbuf.on_cqe(
+                        pool_ref,
+                        &mut self.in_flight,
+                        &mut self.rx_in_flight,
+                        (res, flags),
+                        now,
+                        out,
+                    );
+                }
                 continue;
             }
             if op != OP_SEND && op != OP_RECV {
@@ -500,7 +531,28 @@ impl<const SLOTS: usize, const SLOT_SIZE: usize> UringDriver<SLOTS, SLOT_SIZE> {
         Ok(count)
     }
 
+    fn pending_kernel_sqes(&self) -> usize {
+        let rx_sqes = self
+            .pbuf_rx
+            .as_ref()
+            .map_or(self.rx_in_flight, |p| usize::from(p.is_armed()));
+        rx_sqes + self.tx_in_flight + usize::from(self.wakeup_poll_armed)
+    }
+
     fn replenish_rx(&mut self) -> Result<(), IoError> {
+        if let Some(pbuf) = self.pbuf_rx.as_mut() {
+            // SAFETY: `self.pool` stays valid and unmoved for the lifetime of `self`.
+            let pool_ref = unsafe { self.pool.as_ref() };
+            pbuf.replenish(
+                &mut self.ring,
+                self.socket.as_raw_fd(),
+                pool_ref,
+                &mut self.in_flight,
+                &mut self.rx_in_flight,
+                self.rx_target_depth,
+            );
+            return Ok(());
+        }
         while self.rx_in_flight < self.rx_target_depth {
             let Ok(buf) = self.pool().alloc() else {
                 break;
@@ -566,11 +618,9 @@ impl<const SLOTS: usize, const SLOT_SIZE: usize> UringDriver<SLOTS, SLOT_SIZE> {
 
 impl<const SLOTS: usize, const SLOT_SIZE: usize> Drop for UringDriver<SLOTS, SLOT_SIZE> {
     fn drop(&mut self) {
-        // Flush any queued SQEs first so `AsyncCancel2` has room in the SQ and cancels every
-        // submitted operation before `slot_states` and `pool` are freed.
         let _ = self.ring.submit();
 
-        if self.rx_in_flight + self.tx_in_flight + usize::from(self.wakeup_poll_armed) > 0 {
+        if self.pending_kernel_sqes() > 0 {
             let cancel = opcode::AsyncCancel2::new(types::CancelBuilder::any())
                 .build()
                 .user_data(OP_CANCEL << 48);
@@ -582,23 +632,36 @@ impl<const SLOTS: usize, const SLOT_SIZE: usize> Drop for UringDriver<SLOTS, SLO
             }
             let _ = self.ring.submit();
 
-            // Reap all in-flight RX/TX/wakeup CQEs using CPU-only state so the kernel holds zero
-            // pointers into `slot_states` or `pool` before they are freed.
             let mut spins = 0usize;
-            while self.rx_in_flight + self.tx_in_flight + usize::from(self.wakeup_poll_armed) > 0
-                && spins < 64
-            {
+            while self.pending_kernel_sqes() > 0 && spins < 64 {
                 spins += 1;
                 if self.ring.submit_and_wait(1).is_err() {
                     break;
                 }
                 // SAFETY: `self.pool` remains valid for the entire lifetime of `self`.
                 let pool_ref = unsafe { self.pool.as_ref() };
-                let mut cq = self.ring.completion();
-                for cqe in &mut cq {
-                    let (op, slot_idx, expected_gen) = decode_user_data(cqe.user_data());
+                let mut cqes = Vec::new();
+                {
+                    let mut cq = self.ring.completion();
+                    for cqe in &mut cq {
+                        cqes.push((cqe.user_data(), cqe.flags()));
+                    }
+                }
+                for (user_data, flags) in cqes {
+                    let (op, slot_idx, expected_gen) = decode_user_data(user_data);
                     if op == OP_WAKEUP {
                         self.wakeup_poll_armed = false;
+                        continue;
+                    }
+                    if op == OP_RECV_MULTI {
+                        if let Some(pbuf) = self.pbuf_rx.as_mut() {
+                            pbuf.on_drop_cqe(
+                                pool_ref,
+                                &mut self.in_flight,
+                                &mut self.rx_in_flight,
+                                flags,
+                            );
+                        }
                         continue;
                     }
                     if (op == OP_SEND || op == OP_RECV)
@@ -618,20 +681,30 @@ impl<const SLOTS: usize, const SLOT_SIZE: usize> Drop for UringDriver<SLOTS, SLO
             }
         }
 
-        if self.caps.registered_buffers {
-            let _ = self.ring.submitter().unregister_buffers();
-        }
-
-        // Only deallocate pinned buffers once every in-flight kernel operation has been reaped;
-        // if the kernel failed to deliver a cancellation CQE, leaking is sound whereas freeing
-        // would risk kernel use-after-free.
-        if self.rx_in_flight + self.tx_in_flight == 0 {
-            // SAFETY: All in-flight CQEs have been reaped and buffers unregistered; `slot_states`
-            // and `pool` were allocated via `Box::into_raw` and are freed exactly once here.
+        if self.pending_kernel_sqes() == 0 {
+            if self.caps.pbuf_ring {
+                let _ = self.ring.submitter().unregister_buf_ring(PBUF_BGID);
+            }
+            // SAFETY: `self.pool` remains valid until freed below.
+            let pool_ref = unsafe { self.pool.as_ref() };
+            for slot in &mut self.in_flight {
+                if let Some(buf) = slot.take() {
+                    let _ = pool_ref.unpin_in_flight(buf);
+                    let _ = pool_ref.release(buf);
+                    self.rx_in_flight = self.rx_in_flight.saturating_sub(1);
+                }
+            }
+            if self.caps.registered_buffers {
+                let _ = self.ring.submitter().unregister_buffers();
+            }
+            // SAFETY: All in-flight CQEs have been reaped and rings/buffers unregistered.
             unsafe {
                 self.slot_states.dealloc();
                 drop(Box::from_raw(self.pool.as_ptr()));
             }
+        } else {
+            // Kernel still holds references; leak buffers/rings rather than risking kernel UAF.
+            std::mem::forget(self.pbuf_rx.take());
         }
     }
 }

@@ -19,6 +19,8 @@ pub mod endpoint;
 mod fallback;
 #[cfg(windows)]
 mod iocp;
+#[cfg(target_os = "linux")]
+mod pbuf_ring;
 mod udp_opts;
 #[cfg(target_os = "linux")]
 mod uring;
@@ -74,6 +76,8 @@ pub struct SocketCapabilities {
     pub reuseport: bool,
     /// Whether the Linux kernel supports `IORING_OP_RECVMSG_MULTISHOT`.
     pub recvmsg_multishot: bool,
+    /// Whether `IORING_REGISTER_PBUF_RING` + `RecvMsgMulti` zero-copy RX is active.
+    pub pbuf_ring: bool,
 }
 
 /// Configuration for binding a completion-first UDP driver.
@@ -195,10 +199,45 @@ pub fn split_gro_payload<const SLOTS: usize, const SLOT_SIZE: usize>(
     ecn: EcnCodepoint,
     out: &mut Vec<IoCompletion>,
 ) -> usize {
-    let clamped_total = total_len.min(SLOT_SIZE);
+    split_gro_payload_at(
+        pool,
+        buf,
+        0,
+        total_len,
+        segment_size,
+        peer,
+        rx_time,
+        ecn,
+        out,
+    )
+}
+
+/// Splits a `UDP_GRO` coalesced receive buffer starting at `base_offset` inside `buf`.
+///
+/// Allows `RecvMsgMulti` (`IORING_REGISTER_PBUF_RING`) payloads positioned after the kernel
+/// `io_uring_recvmsg_out` header to deliver segment 0 completely zero-copy in place.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal zero-copy GRO completion splitter with base offset"
+)]
+pub fn split_gro_payload_at<const SLOTS: usize, const SLOT_SIZE: usize>(
+    pool: &SlabPool<SLOTS, SLOT_SIZE>,
+    buf: BufId,
+    base_offset: usize,
+    total_len: usize,
+    segment_size: Option<u16>,
+    peer: SocketAddr,
+    rx_time: InstantNs,
+    ecn: EcnCodepoint,
+    out: &mut Vec<IoCompletion>,
+) -> usize {
+    let clamped_total = total_len.min(SLOT_SIZE.saturating_sub(base_offset));
     let seg = usize::from(segment_size.unwrap_or(0));
     if seg == 0 || clamped_total <= seg {
-        if pool.set_slot_range(buf, 0, clamped_total).is_ok() {
+        if pool
+            .set_slot_range(buf, base_offset, base_offset + clamped_total)
+            .is_ok()
+        {
             out.push(IoCompletion::Rx(ReceivedPacket {
                 datagram: RxDatagram {
                     buf,
@@ -215,7 +254,10 @@ pub fn split_gro_payload<const SLOTS: usize, const SLOT_SIZE: usize>(
         return 0;
     }
 
-    if pool.set_slot_range(buf, 0, clamped_total).is_err() {
+    if pool
+        .set_slot_range(buf, base_offset, base_offset + clamped_total)
+        .is_err()
+    {
         let _ = pool.release(buf);
         return 0;
     }
@@ -256,7 +298,10 @@ pub fn split_gro_payload<const SLOTS: usize, const SLOT_SIZE: usize>(
     }
 
     let mut emitted = 0usize;
-    if pool.set_slot_range(buf, 0, seg).is_ok() {
+    if pool
+        .set_slot_range(buf, base_offset, base_offset + seg)
+        .is_ok()
+    {
         out.push(IoCompletion::Rx(ReceivedPacket {
             datagram: RxDatagram {
                 buf,

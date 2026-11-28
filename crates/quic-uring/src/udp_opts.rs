@@ -380,6 +380,52 @@ pub(crate) fn decode_rx_ecn(hdr: &libc::msghdr) -> EcnCodepoint {
     decode_rx_cmsgs(hdr).ecn
 }
 
+/// Decodes ECN and `UDP_GRO` metadata from raw `RecvMsgOut::control_data()` bytes by copying into
+/// an aligned [`AlignedCmsg`] stack buffer.
+#[cfg(target_os = "linux")]
+pub(crate) fn decode_rx_cmsg_bytes(control_data: &[u8]) -> RxCmsgMeta {
+    if control_data.is_empty() {
+        return RxCmsgMeta {
+            ecn: EcnCodepoint::NotEct,
+            gro_segment_size: None,
+        };
+    }
+    let mut aligned = AlignedCmsg::zeroed();
+    let copy_len = control_data.len().min(aligned.len());
+    aligned.0[..copy_len].copy_from_slice(&control_data[..copy_len]);
+    // SAFETY: Zeroed `msghdr` populated immediately with `aligned` control slice of length `copy_len`.
+    let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
+    hdr.msg_control = aligned.as_mut_ptr().cast::<libc::c_void>();
+    hdr.msg_controllen = copy_len;
+    decode_rx_cmsgs(&hdr)
+}
+
+/// Decodes a [`SocketAddr`] from raw `RecvMsgOut::name_data()` bytes.
+#[cfg(target_os = "linux")]
+pub(crate) fn name_bytes_to_socket_addr(name_data: &[u8]) -> Option<SocketAddr> {
+    if name_data.len() < size_of::<libc::sockaddr_in>() {
+        return None;
+    }
+    // SAFETY: `sockaddr_storage` is a plain C POD struct valid when zeroed.
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let copy_len = name_data.len().min(size_of::<libc::sockaddr_storage>());
+    // SAFETY: `copy_len <= size_of::<sockaddr_storage>()` and both regions do not overlap.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            name_data.as_ptr(),
+            (&raw mut storage).cast::<u8>(),
+            copy_len,
+        );
+    }
+    match i32::from(storage.ss_family) {
+        libc::AF_INET if copy_len >= size_of::<libc::sockaddr_in>() => raw_to_socket_addr(&storage),
+        libc::AF_INET6 if copy_len >= size_of::<libc::sockaddr_in6>() => {
+            raw_to_socket_addr(&storage)
+        }
+        _ => None,
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[allow(dead_code, reason = "helper used by ebpf attachment tests")]
 pub(crate) fn socket_raw_fd(sock: &UdpSocket) -> libc::c_int {
