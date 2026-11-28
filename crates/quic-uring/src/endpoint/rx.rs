@@ -49,9 +49,10 @@ impl<const SLOTS: usize, const SLOT_SIZE: usize> Endpoint<SLOTS, SLOT_SIZE> {
                 // RFC 9000 §17.2.1: route incoming Version Negotiation to the owning client conn.
                 if let Some(vn_dcid) = vn_dcid
                     && let Some(&handle) = self.cid_table.get(&vn_dcid)
-                    && let Some(mc) = self.conns.get_mut(&handle)
+                    && let Some(mc) = self.conns.get_mut(handle)
                 {
                     let _ = mc.conn.on_rx_datagram(self.worker.pool(), datagram);
+                    self.mark_dirty(handle);
                     return;
                 }
                 let _ = self.worker.pool().release(datagram.buf);
@@ -80,7 +81,7 @@ impl<const SLOTS: usize, const SLOT_SIZE: usize> Endpoint<SLOTS, SLOT_SIZE> {
         };
 
         if let Some(&handle) = self.cid_table.get(&dcid)
-            && let Some(mut mc) = self.conns.remove(&handle)
+            && let Some(mut mc) = self.conns.take_slot(handle)
         {
             // Authenticate/decrypt BEFORE accepting peer address migration to prevent
             // off-path unauthenticated connection hijacking.
@@ -95,24 +96,32 @@ impl<const SLOTS: usize, const SLOT_SIZE: usize> Endpoint<SLOTS, SLOT_SIZE> {
                     });
                 }
             }
-            self.conns.insert(handle, mc);
+            self.conns.put_slot(handle, mc);
+            if rx_ok {
+                self.mark_dirty(handle);
+            }
             return;
         }
 
         // RFC 9000 §10.3.1: Stateless Reset packets have an unpredictable prefix (not a tracked
         // DCID) and terminate with a 16-byte stateless reset token; look up in O(1).
         if matches!(parsed, Ok(PacketHeader::Short(_))) && datagram_len >= MIN_STATELESS_RESET_LEN {
+            let mut reset_handle = None;
             if let Ok(view) = self.worker.pool().view(datagram.buf) {
                 let slice = &view[..datagram_len.min(view.len())];
                 if slice.len() >= MIN_STATELESS_RESET_LEN {
                     let mut token = [0u8; 16];
                     token.copy_from_slice(&slice[slice.len() - 16..]);
                     if let Some(&handle) = self.reset_token_table.get(&token)
-                        && let Some(mc) = self.conns.get_mut(&handle)
+                        && let Some(mc) = self.conns.get_mut(handle)
                     {
                         let _ = mc.conn.handle_possible_stateless_reset(slice, now);
+                        reset_handle = Some(handle);
                     }
                 }
+            }
+            if let Some(handle) = reset_handle {
+                self.mark_dirty(handle);
             }
             let _ = self.worker.pool().release(datagram.buf);
             return;
@@ -232,29 +241,37 @@ impl<const SLOTS: usize, const SLOT_SIZE: usize> Endpoint<SLOTS, SLOT_SIZE> {
         }
         let _ = tls.drive(&mut conn);
 
-        let handle = self.alloc_handle();
-        let mut local_cids = vec![local_cid];
-        self.cid_table.insert(local_cid, handle);
-        // Also route retransmitted client Initials & 0-RTT packets addressed to `initial_dcid`
-        // to this connection instead of spawning duplicate server connections.
-        if initial_dcid != local_cid && !self.cid_table.contains_key(&initial_dcid) {
-            self.cid_table.insert(initial_dcid, handle);
-            local_cids.push(initial_dcid);
-        }
         let mut mc = ManagedConn {
             conn,
             tls,
             remote: peer,
             role: Role::Server,
-            local_cids,
+            local_cids: vec![local_cid],
             peer_reset_tokens: Vec::new(),
             established_notified: false,
             closed_notified: false,
+            dirty: false,
         };
-        self.sync_peer_reset_tokens(handle, &mut mc);
-        self.flush_conn_tx(&mut mc, now);
-        self.update_timer(handle, &mc);
-        self.conns.insert(handle, mc);
+        if initial_dcid != local_cid && !self.cid_table.contains_key(&initial_dcid) {
+            mc.local_cids.push(initial_dcid);
+        }
+        let handle = self.conns.insert(mc);
+        self.cid_table.insert(local_cid, handle);
+        // Also route retransmitted client Initials & 0-RTT packets addressed to `initial_dcid`
+        // to this connection instead of spawning duplicate server connections.
+        if initial_dcid != local_cid && !self.cid_table.contains_key(&initial_dcid) {
+            self.cid_table.insert(initial_dcid, handle);
+        }
+        if let Some(mut taken) = self.conns.take_slot(handle) {
+            self.sync_peer_reset_tokens(handle, &mut taken);
+            self.drain_conn_events(handle, &mut taken);
+            let more_tx = self.flush_conn_tx(&mut taken, now);
+            self.update_timer(handle, &taken);
+            self.conns.put_slot(handle, taken);
+            if more_tx {
+                self.mark_dirty(handle);
+            }
+        }
     }
 
     fn send_retry_for(

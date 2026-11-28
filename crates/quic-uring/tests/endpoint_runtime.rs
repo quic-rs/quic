@@ -688,3 +688,119 @@ fn endpoint_reset_token_table_resists_cross_conn_hijack_and_handles_retire_prior
     }
     assert!(c2_closed, "c2 must close on active seq=2 token_t2");
 }
+
+#[test]
+fn endpoint_scales_o1_with_1000_idle_connections_and_1_active() {
+    use quic_crypto::CipherSuite;
+    use quic_uring::ConnectionProfile;
+
+    let (client_tls, server_tls) =
+        build_test_tls_configs(&[b"h3"], Some(CipherSuite::Aes128GcmSha256));
+    let mut s_cfg = EndpointConfig::new(localhost_ephemeral());
+    s_cfg.max_connections = 1024;
+    let mut c_cfg = EndpointConfig::new(localhost_ephemeral());
+    c_cfg.max_connections = 1024;
+    c_cfg.profile = ConnectionProfile::Compact;
+    s_cfg.profile = ConnectionProfile::Compact;
+
+    let mut server: Endpoint<256, 2048> =
+        Endpoint::bind_server(s_cfg, server_tls).expect("bind server");
+    let mut client: Endpoint<256, 2048> =
+        Endpoint::bind_client(c_cfg, client_tls).expect("bind client");
+    let server_addr = server.local_addr();
+
+    // Establish 1 real active connection, plus park 1,000 idle pending connections on `client`.
+    let active = client
+        .connect(server_addr, ServerName::try_from("localhost").expect("sni"))
+        .expect("connect active");
+    let mut established = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !established && Instant::now() < deadline {
+        client.drive().expect("c");
+        server.drive().expect("s");
+        while let Some(ev) = client.poll_event() {
+            if matches!(ev, EndpointEvent::Connected { conn } if conn == active) {
+                established = true;
+            }
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    assert!(established, "active connection must establish");
+
+    let blackhole_sock = std::net::UdpSocket::bind(localhost_ephemeral()).expect("bind blackhole");
+    let blackhole = blackhole_sock.local_addr().expect("blackhole addr");
+    let sni = ServerName::try_from("localhost").expect("sni");
+    for _ in 0..1000 {
+        client.connect(blackhole, sni.clone()).expect("park idle");
+    }
+    assert_eq!(client.active_connections(), 1001);
+
+    // Drain any initial SQ-backpressured TX packets so all 1,000 parked connections are idle.
+    for _ in 0..32 {
+        client.drive().expect("drain dirty");
+        if client.last_drive_polled_conns() == 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_micros(50));
+    }
+    client.drive().expect("idle tick");
+    assert_eq!(
+        client.last_drive_polled_conns(),
+        0,
+        "idle tick with zero RX/timers/mutations must touch 0 connections"
+    );
+
+    // Drive one stream write -> server echo -> client RX on the single active connection.
+    let sid = client
+        .open_stream(active, StreamDirection::Bidirectional)
+        .expect("open_stream");
+    client
+        .stream_write(active, sid, b"o1-ping", true)
+        .expect("stream_write");
+    client.drive().expect("tx");
+    assert_eq!(
+        client.last_drive_polled_conns(),
+        1,
+        "writing to 1 stream must only drive that 1 dirty connection out of 1,001"
+    );
+
+    let mut server_conn = None;
+    let mut echoed = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while echoed.is_empty() && Instant::now() < deadline {
+        server.drive().expect("s");
+        while let Some(ev) = server.poll_event() {
+            match ev {
+                EndpointEvent::Accepted { conn, .. } => server_conn = Some(conn),
+                EndpointEvent::StreamReadable { conn, stream_id } => {
+                    let mut buf = [0u8; 64];
+                    if let Ok((n, fin)) = server.read_stream(conn, stream_id, &mut buf) {
+                        server
+                            .stream_write(conn, stream_id, &buf[..n], fin)
+                            .expect("echo");
+                    }
+                }
+                _ => {}
+            }
+        }
+        client.drive().expect("c");
+        assert!(
+            client.last_drive_polled_conns() <= 2,
+            "O(1) dirty-list must never scan the 1,000 idle connections (polled={})",
+            client.last_drive_polled_conns()
+        );
+        while let Some(ev) = client.poll_event() {
+            if let EndpointEvent::StreamReadable { conn, stream_id } = ev
+                && conn == active
+            {
+                let mut buf = [0u8; 64];
+                if let Ok((n, _)) = client.read_stream(conn, stream_id, &mut buf) {
+                    echoed.extend_from_slice(&buf[..n]);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    assert!(server_conn.is_some());
+    assert_eq!(echoed, b"o1-ping");
+}
