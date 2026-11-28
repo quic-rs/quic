@@ -1,7 +1,7 @@
 # Bound concurrent Linux io_uring tests so simultaneous IORING_REGISTER_BUFFERS allocations stay
 # safely within Linux's default 8 MiB RLIMIT_MEMLOCK without skipping or weakening any assertion.
 [test-groups]
-io-uring = { max-threads = 4 }
+io-uring = { max-threads = 1 }
 
 [[profile.default.overrides]]
 filter = 'package(quic-uring) | package(quic-tokio) | package(quic-interop)'

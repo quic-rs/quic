@@ -10,12 +10,14 @@ description = "Pure-Rust no_std QUIC v1/v2 cryptography (RFC 9001 & RFC 9369) wi
 [features]
 default = []
 std = []
+hw-crypto = ["std", "dep:graviola"]
 
 [dependencies]
 aes.workspace = true
 aes-gcm.workspace = true
 chacha20.workspace = true
 chacha20poly1305.workspace = true
+graviola = { workspace = true, optional = true }
 hkdf.workspace = true
 sha2.workspace = true
 zeroize.workspace = true

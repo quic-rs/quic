@@ -55,6 +55,10 @@ hkdf = { version = "0.13", default-features = false }
 sha2 = { version = "0.11", default-features = false, features = ["zeroize"] }
 zeroize = { version = "1.8", default-features = false, features = ["derive"] }
 
+# Opt-in hardware-accelerated cryptography (inline asm AES-NI/AVX2/VAES/NEON, zero C/cc/cmake)
+graviola = "0.4.5"
+rustls-graviola = "0.4.0"
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_debug_implementations = "warn"

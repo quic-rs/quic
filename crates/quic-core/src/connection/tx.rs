@@ -633,7 +633,13 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
             if let Some(p) = self.paths.get_mut(path_id) {
                 let d_bytes = p.cc.delivered_bytes();
                 let d_time = p.cc.delivered_time();
-                let pacing = Some(p.cc.schedule_tx_time(now, written as u64));
+                // RFC 9002 §7.7: non-in-flight pure ACK packets are not congestion-controlled
+                // and must not be delayed by the sender's data pacer.
+                let pacing = if in_flight {
+                    Some(p.cc.schedule_tx_time(now, written as u64))
+                } else {
+                    None
+                };
                 p.stats.tx_packets += 1;
                 p.stats.tx_bytes = p.stats.tx_bytes.saturating_add(written as u64);
                 if in_flight {

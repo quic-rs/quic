@@ -349,3 +349,359 @@ fn masque_rejects_malformed_capsules_and_paths() {
     );
     assert_eq!(decode_context_payload(&[]), Err(MasqueError::InvalidFormat));
 }
+
+#[test]
+fn masque_zero_copy_slabpool_rx_to_tx_forwarding_reuses_same_buf_id() {
+    use quic_buf::{EcnCodepoint, RxDatagram, SlabPool};
+    use quic_masque::MasqueError;
+
+    // Two independent TLS 1.3 QUIC hops connected through a zero-copy MASQUE proxy:
+    //   client_a ---> [proxy_in  <-- same SlabPool BufId -->  proxy_out] ---> target_b
+    let mut hop1 = establish_tls_pair(0xaa01);
+    let mut hop2 = establish_tls_pair(0xbb02);
+
+    let mut client_m = MasqueEndpoint::new();
+    let mut proxy_in_m = MasqueEndpoint::new();
+    let mut proxy_out_m = MasqueEndpoint::new();
+    let mut target_m = MasqueEndpoint::new();
+
+    // Establish CONNECT-UDP tunnel on hop 1 (with a distinct non-zero stream ID by opening an
+    // earlier client bidi stream first so `in_sid != out_sid`) and hop 2.
+    let _dummy_sid = hop1
+        .client
+        .open_stream(quic_core::StreamDirection::Bidirectional)
+        .expect("dummy stream to offset in_sid");
+    let in_sid = client_m
+        .connect_udp(&mut hop1.client, "proxy.example", "198.51.100.7", 5353)
+        .expect("hop1 connect_udp");
+    let out_sid = proxy_out_m
+        .connect_udp(&mut hop2.client, "upstream.example", "198.51.100.7", 5353)
+        .expect("hop2 connect_udp");
+    assert_ne!(
+        in_sid, out_sid,
+        "inbound and outbound MASQUE tunnel stream IDs must differ to verify independent lookup"
+    );
+
+    for _ in 0..40 {
+        client_m.poll(&mut hop1.client).expect("c poll");
+        proxy_in_m.poll(&mut hop1.server).expect("pin poll");
+        while let Some(ev) = proxy_in_m.poll_event() {
+            if let MasqueEvent::TunnelRequest {
+                stream_id,
+                protocol,
+                ..
+            } = ev
+            {
+                proxy_in_m
+                    .accept_tunnel(&mut hop1.server, stream_id, protocol)
+                    .expect("accept hop1");
+            }
+        }
+        let _ = client_m.poll_event();
+        hop1.run_until(hop1.now() + DurationNs::from_millis(15));
+
+        proxy_out_m.poll(&mut hop2.client).expect("pout poll");
+        target_m.poll(&mut hop2.server).expect("tgt poll");
+        while let Some(ev) = target_m.poll_event() {
+            if let MasqueEvent::TunnelRequest {
+                stream_id,
+                protocol,
+                ..
+            } = ev
+            {
+                target_m
+                    .accept_tunnel(&mut hop2.server, stream_id, protocol)
+                    .expect("accept hop2");
+            }
+        }
+        let _ = proxy_out_m.poll_event();
+        hop2.run_until(hop2.now() + DurationNs::from_millis(15));
+    }
+
+    // Shared proxy SlabPool: verify exact same BufId passes from RX through MASQUE re-framing to TX.
+    let proxy_pool: SlabPool<32, 1600> = SlabPool::new();
+    let payload = b"zero-copy-masque-udp-forwarding-payload-9298";
+
+    // Client sends a MASQUE UDP datagram; capture the encrypted 1-RTT packet from hop1.client.
+    let now = hop1.now() + DurationNs::from_millis(50);
+    client_m
+        .send_packet_datagram(&mut hop1.client, in_sid, payload)
+        .expect("client send datagram");
+    let c_tx = hop1
+        .client
+        .poll_transmit(&hop1.client_pool, now)
+        .expect("poll client tx")
+        .expect("datagram tx packet");
+    let wire_bytes =
+        hop1.client_pool.view(c_tx.buf).expect("view")[..usize::from(c_tx.len)].to_vec();
+    hop1.client_pool.release(c_tx.buf).expect("release");
+
+    // Load wire packet into proxy's SlabPool (simulating io_uring RX completion into `rx_buf`).
+    let rx_buf = proxy_pool.alloc().expect("alloc proxy rx");
+    {
+        let mut v = proxy_pool.view_mut(rx_buf).expect("vm");
+        v.extend_tail(wire_bytes.len())
+            .expect("ext")
+            .copy_from_slice(&wire_bytes);
+    }
+    let rx = RxDatagram {
+        buf: rx_buf,
+        len: wire_bytes.len() as u16,
+        path_id: 0,
+        rx_time: now,
+        ecn: EcnCodepoint::NotEct,
+    };
+
+    // 1. Proxy receives with zero-copy ownership transfer (retains `rx_buf`).
+    hop1.server
+        .on_rx_datagram_zero_copy(&proxy_pool, rx)
+        .expect("zero-copy rx");
+    assert_eq!(
+        proxy_pool.allocated_count(),
+        1,
+        "rx_buf must stay owned in proxy_pool until forwarded"
+    );
+
+    // 2. Proxy strips inbound H3+MASQUE headers via `advance()`, validates against `proxy_in_m`,
+    //    prepends outbound headers via `prepend()`, and enqueues the SAME BufId on hop2.client.
+    let (stripped_sid, forwarded_buf) = proxy_out_m
+        .forward_datagram_zero_copy(
+            &proxy_in_m,
+            &mut hop1.server,
+            &mut hop2.client,
+            &proxy_pool,
+            out_sid,
+        )
+        .expect("zero-copy forward")
+        .expect("forwarded datagram");
+    assert_eq!(stripped_sid, in_sid);
+    assert_eq!(
+        forwarded_buf, rx_buf,
+        "MASQUE forwarding must hand off the exact same SlabPool BufId"
+    );
+
+    // 3. Outbound connection seals the 1-RTT packet IN PLACE inside `rx_buf`!
+    let tx_now = hop2.now() + DurationNs::from_millis(50);
+    let out_tx = hop2
+        .client
+        .poll_transmit(&proxy_pool, tx_now)
+        .expect("poll outbound tx")
+        .expect("outbound tx datagram");
+    assert_eq!(
+        out_tx.buf, rx_buf,
+        "outbound poll_transmit must reuse the exact same RX BufId with zero payload copy"
+    );
+    assert_eq!(
+        proxy_pool.allocated_count(),
+        1,
+        "zero extra slab slots should be allocated on the zero-copy fast path"
+    );
+
+    // 4. Deliver forwarded packet to target_b and verify exact payload decryption & delivery.
+    let fwd_wire = proxy_pool.view(out_tx.buf).expect("view")[..usize::from(out_tx.len)].to_vec();
+    proxy_pool.release(out_tx.buf).expect("release tx buf");
+    assert_eq!(
+        proxy_pool.allocated_count(),
+        0,
+        "proxy SlabPool must have zero leaks"
+    );
+
+    let tgt_rx_buf = hop2.server_pool.alloc().expect("alloc tgt rx");
+    {
+        let mut v = hop2.server_pool.view_mut(tgt_rx_buf).expect("vm");
+        v.extend_tail(fwd_wire.len())
+            .expect("ext")
+            .copy_from_slice(&fwd_wire);
+    }
+    hop2.server
+        .on_rx_datagram(
+            &hop2.server_pool,
+            RxDatagram {
+                buf: tgt_rx_buf,
+                len: fwd_wire.len() as u16,
+                path_id: 0,
+                rx_time: tx_now,
+                ecn: EcnCodepoint::NotEct,
+            },
+        )
+        .expect("target rx");
+    target_m.poll(&mut hop2.server).expect("target poll");
+    let mut got_payload = None;
+    while let Some(ev) = target_m.poll_event() {
+        if let MasqueEvent::PacketReceived {
+            stream_id,
+            protocol,
+            payload: p,
+        } = ev
+        {
+            assert_eq!(stream_id, out_sid);
+            assert_eq!(protocol, MasqueProtocol::ConnectUdp);
+            got_payload = Some(p);
+        }
+    }
+    assert_eq!(got_payload.as_deref(), Some(payload.as_slice()));
+
+    // 5. Verify non-zero Context ID fails cleanly AND releases the SlabPool slot without leaking.
+    let bad_buf = proxy_pool.alloc_with_headroom(32).expect("alloc bad");
+    {
+        let mut v = proxy_pool.view_mut(bad_buf).expect("vm");
+        v.append(&[0x00, 0x07, 0xde, 0xad]).expect("append"); // qsid=0, ctx_id=7 (unsupported)
+    }
+    assert_eq!(
+        MasqueEndpoint::strip_datagram_in_place(&proxy_pool, bad_buf),
+        Err(MasqueError::UnsupportedContextId(7))
+    );
+    proxy_pool.release(bad_buf).expect("release bad");
+    assert_eq!(proxy_pool.allocated_count(), 0);
+
+    // 6. Verify fallback when caller passes a BufId with 0 headroom: still transmits cleanly
+    //    and releases the input slot without leaking.
+    let tight_buf = proxy_pool.alloc().expect("alloc tight");
+    {
+        let mut v = proxy_pool.view_mut(tight_buf).expect("vm");
+        v.append(&[0x00, 0x00, b'o', b'k']).expect("append");
+    }
+    hop2.client
+        .send_datagram_buf(None, tight_buf, 4)
+        .expect("enqueue tight buf");
+    let fb_tx = hop2
+        .client
+        .poll_transmit(&proxy_pool, tx_now + DurationNs::from_millis(5))
+        .expect("poll fallback tx")
+        .expect("fallback tx");
+    proxy_pool.release(fb_tx.buf).expect("release fb tx");
+
+    // 7. Tiny (0-, 1-, 2-, 3-byte) zero-copy datagrams must NOT suffer trailing 0x00 padding
+    //    corruption when sealed in place with `0x30` DATAGRAM framing.
+    for tiny in [
+        &b""[..],
+        &b"\x42"[..],
+        &b"\xde\xad"[..],
+        &b"\x01\x02\x03"[..],
+    ] {
+        let b = proxy_pool.alloc_with_headroom(40).expect("alloc tiny");
+        {
+            let mut v = proxy_pool.view_mut(b).expect("vm tiny");
+            v.append(tiny).expect("append tiny");
+        }
+        hop2.client
+            .send_datagram_buf(None, b, tiny.len() as u16)
+            .expect("send tiny buf");
+        let tx = hop2
+            .client
+            .poll_transmit(&proxy_pool, tx_now + DurationNs::from_millis(6))
+            .expect("poll tiny tx")
+            .expect("tiny tx");
+        assert_eq!(tx.buf, b, "tiny datagram must still seal in place");
+        let wire = proxy_pool.view(tx.buf).expect("view tiny")[..usize::from(tx.len)].to_vec();
+        proxy_pool.release(tx.buf).expect("release tiny tx");
+
+        let rx_b = hop2.server_pool.alloc().expect("alloc tiny rx");
+        {
+            let mut v = hop2.server_pool.view_mut(rx_b).expect("vm tiny rx");
+            v.extend_tail(wire.len())
+                .expect("ext tiny rx")
+                .copy_from_slice(&wire);
+        }
+        hop2.server
+            .on_rx_datagram_zero_copy(
+                &hop2.server_pool,
+                RxDatagram {
+                    buf: rx_b,
+                    len: wire.len() as u16,
+                    path_id: 0,
+                    rx_time: tx_now + DurationNs::from_millis(7),
+                    ecn: EcnCodepoint::NotEct,
+                },
+            )
+            .expect("rx tiny zero-copy");
+        let got = hop2
+            .server
+            .recv_datagram_buf()
+            .expect("recv tiny pooled dgram");
+        assert_eq!(got.buf, rx_b);
+        assert_eq!(
+            hop2.server_pool.view(got.buf).expect("view got").as_slice(),
+            tiny,
+            "tiny zero-copy datagram payload must arrive bit-identical without trailing padding"
+        );
+        hop2.server_pool.release(got.buf).expect("release tiny rx");
+    }
+
+    // 8. `send_packet_datagram_zero_copy` rolls back prepended framing if `send_datagram_buf` fails.
+    let big = proxy_pool.alloc_with_headroom(32).expect("alloc big");
+    {
+        let mut v = proxy_pool.view_mut(big).expect("vm big");
+        v.extend_tail(1450).expect("ext big").fill(0x7e);
+    }
+    assert!(
+        proxy_out_m
+            .send_packet_datagram_zero_copy(&mut hop2.client, &proxy_pool, out_sid, big)
+            .is_err(),
+        "oversized payload must fail send_datagram_buf"
+    );
+    assert_eq!(
+        proxy_pool.view(big).expect("view big").len(),
+        1450,
+        "failed send_packet_datagram_zero_copy must restore original active slice"
+    );
+    proxy_pool.release(big).expect("release big");
+
+    // 9. Congestion control safety (RFC 9221 §5): zero-copy datagrams MUST respect cwnd and not
+    //    transmit while cwnd is exhausted.
+    let mut cwnd_exhausted = false;
+    let drain_t = tx_now + DurationNs::from_millis(8);
+    let fill_len = hop2
+        .client
+        .config()
+        .effective_max_datagram_payload()
+        .min(512);
+    // Exhaust cwnd with max-allowed datagrams (bounded to MAX_INFLIGHT=64).
+    for _ in 0..64 {
+        let b = proxy_pool.alloc_with_headroom(32).expect("alloc fill");
+        {
+            let mut v = proxy_pool.view_mut(b).expect("vm fill");
+            v.extend_tail(fill_len).expect("ext fill").fill(0x33);
+        }
+        hop2.client
+            .send_datagram_buf(None, b, fill_len as u16)
+            .expect("enqueue fill");
+        match hop2.client.poll_transmit(&proxy_pool, drain_t) {
+            Ok(Some(tx)) => {
+                let _ = proxy_pool.release(tx.buf);
+            }
+            Ok(None) => {
+                cwnd_exhausted = true;
+                break;
+            }
+            Err(e) => panic!("unexpected poll_transmit error while filling cwnd: {e}"),
+        }
+    }
+    assert!(
+        cwnd_exhausted,
+        "expected cwnd to saturate before 64 packets"
+    );
+    let blocked_buf = proxy_pool.alloc_with_headroom(32).expect("alloc blocked");
+    {
+        let mut v = proxy_pool.view_mut(blocked_buf).expect("vm blocked");
+        v.append(b"must-wait-for-cwnd").expect("append blocked");
+    }
+    hop2.client
+        .send_datagram_buf(None, blocked_buf, 18)
+        .expect("enqueue while cwnd full");
+    assert!(
+        hop2.client
+            .poll_transmit(&proxy_pool, drain_t)
+            .expect("poll while cwnd full")
+            .is_none(),
+        "zero-copy datagram must not bypass BBRv3 cwnd when path is congestion-limited"
+    );
+
+    hop1.server.drain_datagram_bufs(&proxy_pool);
+    hop2.client.drain_datagram_bufs(&proxy_pool);
+    assert_eq!(
+        proxy_pool.allocated_count(),
+        0,
+        "all slab slots cleanly reclaimed"
+    );
+}

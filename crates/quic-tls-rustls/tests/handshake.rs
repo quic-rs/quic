@@ -322,3 +322,98 @@ fn pure_rust_tls13_session_resumption_and_zero_rtt_early_data() {
     assert!(fin);
     assert_eq!(&rx[..n], b"early-data-over-aes256-0rtt");
 }
+
+#[cfg(feature = "hw-crypto")]
+#[test]
+fn hw_crypto_graviola_tls13_handshake_completes_and_transfers_stream_data() {
+    use std::sync::Arc;
+
+    use quic_tls_rustls::test_certs::generate_ed25519_cert;
+    use quic_tls_rustls::{
+        ClientConfig, RootCertStore, ServerConfig, hardware_accelerated_quic_provider_for_suite,
+    };
+
+    let id = generate_ed25519_cert(&["localhost"]);
+    let provider = Arc::new(hardware_accelerated_quic_provider_for_suite(
+        CipherSuite::Aes128GcmSha256,
+    ));
+
+    let mut roots = RootCertStore::empty();
+    roots.add(id.cert_der.clone()).expect("add root");
+
+    let mut client_tls_cfg = ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("client tls13")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    client_tls_cfg.alpn_protocols = vec![b"h3".to_vec()];
+
+    let mut server_tls_cfg = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("server tls13")
+        .with_no_client_auth()
+        .with_single_cert(vec![id.cert_der], id.key_der)
+        .expect("server cert");
+    server_tls_cfg.alpn_protocols = vec![b"h3".to_vec()];
+
+    let c_cid = ConnectionId::try_from_slice(b"hwclnt01").expect("c cid");
+    let s_cid = ConnectionId::try_from_slice(b"hwsrvr01").expect("s cid");
+    let c_cfg =
+        ConnectionConfig::new(Role::Client, QuicVersion::V1, c_cid, s_cid).with_external_tls();
+    let mut s_cfg =
+        ConnectionConfig::new(Role::Server, QuicVersion::V1, s_cid, c_cid).with_external_tls();
+    s_cfg
+        .local_transport_params
+        .original_destination_connection_id = Some(s_cid);
+
+    let mut c_tls = TlsSession::new_client(
+        &Arc::new(client_tls_cfg),
+        QuicVersion::V1,
+        ServerName::try_from("localhost").expect("sni"),
+        c_cfg.local_transport_params,
+    )
+    .expect("c tls");
+    let mut s_tls = TlsSession::new_server(
+        &Arc::new(server_tls_cfg),
+        QuicVersion::V1,
+        s_cfg.local_transport_params,
+    )
+    .expect("s tls");
+
+    let mut client: Connection<4, 64> =
+        Connection::new(c_cfg, s_cid, InstantNs::ZERO).expect("client");
+    let mut server: Connection<4, 64> =
+        Connection::new(s_cfg, s_cid, InstantNs::ZERO).expect("server");
+    c_tls.drive(&mut client).expect("c drive");
+    s_tls.drive(&mut server).expect("s drive");
+
+    let mut sim = SimHarness::new(client, server, 0x55aa);
+    sim.set_link(PathId::PRIMARY, LinkProfile::default());
+    for step in 1..=60u64 {
+        sim.run_until(InstantNs::from_millis(step * 15));
+        c_tls.drive(&mut sim.client).expect("c drive");
+        s_tls.drive(&mut sim.server).expect("s drive");
+        if sim.client.state() == ConnectionState::Established
+            && sim.server.state() == ConnectionState::Established
+        {
+            break;
+        }
+    }
+    assert_eq!(sim.client.state(), ConnectionState::Established);
+    assert_eq!(sim.server.state(), ConnectionState::Established);
+
+    let sid = sim
+        .client
+        .open_stream(StreamDirection::Bidirectional)
+        .expect("open stream");
+    sim.client
+        .stream_write(sid, b"graviola-hw-crypto-stream", true)
+        .expect("write");
+    let after = sim.now() + DurationNs::from_millis(400);
+    sim.run_until(after);
+
+    let mut rx = [0u8; 64];
+    let (n, fin) = sim.server.read_stream(sid, &mut rx).expect("read");
+    assert!(fin);
+    assert_eq!(&rx[..n], b"graviola-hw-crypto-stream");
+}

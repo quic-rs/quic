@@ -425,6 +425,71 @@ pub fn seal_short_packet_for_path(
     Ok(final_len)
 }
 
+/// Seals a 1-RTT Short Header packet directly in place inside `buf`, where plaintext frames
+/// ALREADY occupy `buf[header_len..header_len + plaintext_len]` (`header_len = 1 + dcid.len() + pn_len`).
+///
+/// Writes the short header into `buf[..header_len]`, encrypts the plaintext in place, writes
+/// the 16-byte AEAD tag (plus minimal zero padding if `pn_len + plaintext_len < 4`), and applies
+/// RFC 9001 §5.4 header protection without copying any payload bytes.
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidHeader`], [`CoreError::BufferTooShort`], or [`CoreError::Crypto`].
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit zero-copy in-place packet sealing parameters"
+)]
+pub fn seal_short_packet_in_place_for_path(
+    buf: &mut [u8],
+    dcid: ConnectionId,
+    spin_bit: bool,
+    key_phase: bool,
+    path_id: u32,
+    packet_number: u64,
+    pn_len: usize,
+    plaintext_len: usize,
+    keys: &KeySet,
+) -> Result<usize, CoreError> {
+    if !(1..=4).contains(&pn_len) {
+        return Err(CoreError::InvalidHeader);
+    }
+    let header_len = 1 + dcid.len() + pn_len;
+    let min_payload_for_hp = 4usize.saturating_sub(pn_len);
+    let padded_plaintext_len = plaintext_len.max(min_payload_for_hp);
+    let total_len = header_len + padded_plaintext_len + AEAD_TAG_LEN;
+    if total_len > buf.len() {
+        return Err(CoreError::BufferTooShort);
+    }
+
+    let mut first_byte = 0x40 | ((pn_len as u8) - 1);
+    if spin_bit {
+        first_byte |= 0x20;
+    }
+    if key_phase {
+        first_byte |= 0x04;
+    }
+
+    let pn_offset = 1 + dcid.len();
+    buf[0] = first_byte;
+    buf[1..pn_offset].copy_from_slice(dcid.as_slice());
+    let pn_bytes = packet_number.to_be_bytes();
+    buf[pn_offset..header_len].copy_from_slice(&pn_bytes[8 - pn_len..]);
+
+    if padded_plaintext_len > plaintext_len {
+        buf[header_len + plaintext_len..header_len + padded_plaintext_len].fill(0);
+    }
+
+    let (aad, rest) = buf.split_at_mut(header_len);
+    let (payload_mut, tag_rest) = rest.split_at_mut(padded_plaintext_len);
+    let tag = keys
+        .packet
+        .encrypt_in_place_for_path(path_id, packet_number, aad, payload_mut)?;
+    tag_rest[..AEAD_TAG_LEN].copy_from_slice(&tag);
+
+    apply_hp(&keys.header, &mut buf[..total_len], pn_offset)?;
+    Ok(total_len)
+}
+
 /// Removes header protection and decrypts a single QUIC packet in place inside `buf`.
 ///
 /// `largest_pn` is the highest authenticated packet number previously seen in this
@@ -481,7 +546,7 @@ pub fn open_packet_in_place(
     let (ct, tag_slice) = ct_and_tag.split_at_mut(payload_len);
     let tag: [u8; AEAD_TAG_LEN] = tag_slice.try_into().map_err(|_| CoreError::InvalidHeader)?;
 
-    keys.packet.decrypt_in_place(packet_number, aad, ct, &tag)?;
+    keys.packet.open_in_place(packet_number, aad, ct, &tag)?;
 
     Ok(OpenedPacket {
         header,
@@ -581,7 +646,7 @@ pub fn decrypt_short_packet_in_place_for_path(
     let (ct, tag_slice) = ct_and_tag.split_at_mut(payload_len);
     let tag: [u8; AEAD_TAG_LEN] = tag_slice.try_into().map_err(|_| CoreError::InvalidHeader)?;
 
-    packet_key.decrypt_in_place_for_path(path_id, unprotected.packet_number, aad, ct, &tag)?;
+    packet_key.open_in_place_for_path(path_id, unprotected.packet_number, aad, ct, &tag)?;
 
     Ok(OpenedPacket {
         header: PacketHeader::Short(unprotected.header),

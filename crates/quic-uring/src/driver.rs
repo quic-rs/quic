@@ -93,6 +93,18 @@ impl<const SLOTS: usize, const SLOT_SIZE: usize> CompletionDriver<SLOTS, SLOT_SI
         }
     }
 
+    /// Returns total `IORING_CQE_F_NOTIF` zero-copy TX notifications received (0 on non-uring).
+    #[must_use]
+    pub const fn sendmsg_zc_notifs(&self) -> u64 {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Uring(u) => u.sendmsg_zc_notifs(),
+            #[cfg(windows)]
+            Self::Iocp(_) => 0,
+            Self::PollUdp(_) => 0,
+        }
+    }
+
     /// Returns a shared reference to the owned [`SlabPool`].
     #[must_use]
     pub fn pool(&self) -> &SlabPool<SLOTS, SLOT_SIZE> {

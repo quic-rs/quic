@@ -342,3 +342,78 @@ fn aes_256_gcm_sha384_derivation_protection_hp_and_key_update() {
     let m2 = quic_crypto::compute_token_mac(&secret, b"retry", b"127.0.0.2:4433");
     assert_ne!(m1, m2);
 }
+
+#[cfg(feature = "hw-crypto")]
+#[test]
+fn hw_crypto_aead_interoperates_bit_identically_with_pure_rust_across_all_suites() {
+    let iv = [0x91u8; 12];
+    let aad = b"quic-short-header-aad";
+
+    let pairs = [
+        (
+            PacketKey::new_aes_128_gcm_pure_rust([0x11; 16], iv),
+            PacketKey::new_aes_128_gcm([0x11; 16], iv),
+        ),
+        (
+            PacketKey::new_aes_256_gcm_pure_rust([0x22; 32], iv),
+            PacketKey::new_aes_256_gcm([0x22; 32], iv),
+        ),
+        (
+            PacketKey::new_chacha20_poly1305_pure_rust([0x33; 32], iv),
+            PacketKey::new_chacha20_poly1305([0x33; 32], iv),
+        ),
+    ];
+
+    for (pure, hw) in pairs {
+        assert!(!pure.is_hardware_accelerated());
+        let mut msg_pure = *b"pure-rust and graviola bit-identical interoperability payload!";
+        let mut msg_hw = msg_pure;
+
+        let tag_pure = pure
+            .encrypt_in_place_for_path(3, 99, aad, &mut msg_pure)
+            .expect("pure encrypt");
+        let tag_hw = hw
+            .encrypt_in_place_for_path(3, 99, aad, &mut msg_hw)
+            .expect("hw encrypt");
+        assert_eq!(msg_pure, msg_hw, "ciphertext must be bit-identical");
+        assert_eq!(tag_pure, tag_hw, "AEAD tag must be bit-identical");
+
+        // Tampered tag must fail WITHOUT corrupting ciphertext so caller can retry.
+        let mut bad_tag = tag_hw;
+        bad_tag[0] ^= 0x01;
+        let ct_snapshot = msg_hw;
+        assert!(
+            hw.decrypt_in_place_for_path(3, 99, aad, &mut msg_hw, &bad_tag)
+                .is_err()
+        );
+        assert_eq!(
+            msg_hw, ct_snapshot,
+            "failed hw decrypt must preserve ciphertext for RFC 9001 §6.3 key-phase retries"
+        );
+
+        // Cross-decrypt both ways, including hot-path `open_in_place_for_path`.
+        hw.open_in_place_for_path(3, 99, aad, &mut msg_pure, &tag_pure)
+            .expect("hw opens pure");
+        pure.open_in_place_for_path(3, 99, aad, &mut msg_hw, &tag_hw)
+            .expect("pure opens hw");
+        assert_eq!(&msg_pure, &msg_hw);
+
+        // Jumbo payload (>2048 B) must also preserve ciphertext on failed `decrypt_in_place`
+        // and round-trip cleanly through `open_in_place`.
+        let mut jumbo = vec![0xa5u8; 4096];
+        let jumbo_tag = hw
+            .encrypt_in_place_for_path(1, 100, aad, &mut jumbo)
+            .expect("hw encrypt jumbo");
+        let jumbo_ct = jumbo.clone();
+        let mut bad_jumbo_tag = jumbo_tag;
+        bad_jumbo_tag[15] ^= 0x80;
+        assert!(
+            hw.decrypt_in_place_for_path(1, 100, aad, &mut jumbo, &bad_jumbo_tag)
+                .is_err()
+        );
+        assert_eq!(jumbo, jumbo_ct, "jumbo failed decrypt must keep ciphertext");
+        hw.open_in_place_for_path(1, 100, aad, &mut jumbo, &jumbo_tag)
+            .expect("hw open jumbo");
+        assert!(jumbo.iter().all(|&b| b == 0xa5));
+    }
+}

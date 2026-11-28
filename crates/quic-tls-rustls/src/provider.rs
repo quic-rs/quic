@@ -13,19 +13,43 @@ use rustls::{
     CipherSuite as RustlsCipherSuite, Error as RustlsError, SupportedCipherSuite, Tls13CipherSuite,
 };
 
-/// `rustls::quic::Algorithm` backed directly by pure-Rust [`quic-crypto`](quic_crypto).
+/// `rustls::quic::Algorithm` backed directly by [`quic-crypto`](quic_crypto).
 struct QuicCryptoAlg {
     suite: CipherSuite,
+    #[cfg(feature = "hw-crypto")]
+    use_hw: bool,
 }
 
 static QUIC_AES_128_GCM: QuicCryptoAlg = QuicCryptoAlg {
     suite: CipherSuite::Aes128GcmSha256,
+    #[cfg(feature = "hw-crypto")]
+    use_hw: false,
 };
 static QUIC_AES_256_GCM: QuicCryptoAlg = QuicCryptoAlg {
     suite: CipherSuite::Aes256GcmSha384,
+    #[cfg(feature = "hw-crypto")]
+    use_hw: false,
 };
 static QUIC_CHACHA20_POLY1305: QuicCryptoAlg = QuicCryptoAlg {
     suite: CipherSuite::ChaCha20Poly1305Sha256,
+    #[cfg(feature = "hw-crypto")]
+    use_hw: false,
+};
+
+#[cfg(feature = "hw-crypto")]
+static HW_QUIC_AES_128_GCM: QuicCryptoAlg = QuicCryptoAlg {
+    suite: CipherSuite::Aes128GcmSha256,
+    use_hw: true,
+};
+#[cfg(feature = "hw-crypto")]
+static HW_QUIC_AES_256_GCM: QuicCryptoAlg = QuicCryptoAlg {
+    suite: CipherSuite::Aes256GcmSha384,
+    use_hw: true,
+};
+#[cfg(feature = "hw-crypto")]
+static HW_QUIC_CHACHA20_POLY1305: QuicCryptoAlg = QuicCryptoAlg {
+    suite: CipherSuite::ChaCha20Poly1305Sha256,
+    use_hw: true,
 };
 
 struct QuicPacketKeyAdapter(PacketKey);
@@ -84,7 +108,7 @@ impl RustlsPacketKey for QuicPacketKeyAdapter {
             .try_into()
             .map_err(|_| RustlsError::DecryptError)?;
         self.0
-            .decrypt_in_place_for_path(path_id, packet_number, header, ct, &tag)
+            .open_in_place_for_path(path_id, packet_number, header, ct, &tag)
             .map_err(|_| RustlsError::DecryptError)?;
         Ok(&payload[..ct_len])
     }
@@ -158,21 +182,40 @@ impl RustlsQuicAlg for QuicCryptoAlg {
     fn packet_key(&self, key: AeadKey, iv: Iv) -> Box<dyn RustlsPacketKey> {
         let mut iv_arr = [0u8; 12];
         iv_arr.copy_from_slice(iv.as_ref());
-        let pk = match self.suite {
-            CipherSuite::Aes128GcmSha256 => {
+        #[cfg(feature = "hw-crypto")]
+        let use_hw = self.use_hw;
+        #[cfg(not(feature = "hw-crypto"))]
+        let use_hw = false;
+        let pk = match (self.suite, use_hw) {
+            (CipherSuite::Aes128GcmSha256, true) => {
                 let mut k = [0u8; 16];
                 k.copy_from_slice(&key.as_ref()[..16]);
                 PacketKey::new_aes_128_gcm(k, iv_arr)
             }
-            CipherSuite::Aes256GcmSha384 => {
+            (CipherSuite::Aes128GcmSha256, false) => {
+                let mut k = [0u8; 16];
+                k.copy_from_slice(&key.as_ref()[..16]);
+                PacketKey::new_aes_128_gcm_pure_rust(k, iv_arr)
+            }
+            (CipherSuite::Aes256GcmSha384, true) => {
                 let mut k = [0u8; 32];
                 k.copy_from_slice(&key.as_ref()[..32]);
                 PacketKey::new_aes_256_gcm(k, iv_arr)
             }
-            CipherSuite::ChaCha20Poly1305Sha256 => {
+            (CipherSuite::Aes256GcmSha384, false) => {
+                let mut k = [0u8; 32];
+                k.copy_from_slice(&key.as_ref()[..32]);
+                PacketKey::new_aes_256_gcm_pure_rust(k, iv_arr)
+            }
+            (CipherSuite::ChaCha20Poly1305Sha256, true) => {
                 let mut k = [0u8; 32];
                 k.copy_from_slice(&key.as_ref()[..32]);
                 PacketKey::new_chacha20_poly1305(k, iv_arr)
+            }
+            (CipherSuite::ChaCha20Poly1305Sha256, false) => {
+                let mut k = [0u8; 32];
+                k.copy_from_slice(&key.as_ref()[..32]);
+                PacketKey::new_chacha20_poly1305_pure_rust(k, iv_arr)
             }
         };
         Box::new(QuicPacketKeyAdapter(pk))
@@ -213,7 +256,14 @@ fn quic_enabled_suites() -> &'static [SupportedCipherSuite] {
         let base = rustls_pure::provider();
         let mut out = Vec::with_capacity(3);
         for cs in base.cipher_suites {
-            let SupportedCipherSuite::Tls13(tls13) = cs;
+            let tls13 = match cs {
+                SupportedCipherSuite::Tls13(tls13) => tls13,
+                #[allow(
+                    unreachable_patterns,
+                    reason = "rustls/tls12 variant exists only when hw-crypto enables rustls-graviola"
+                )]
+                _ => continue,
+            };
             let quic_alg: Option<&'static dyn RustlsQuicAlg> = match tls13.common.suite {
                 RustlsCipherSuite::TLS13_AES_128_GCM_SHA256 => Some(&QUIC_AES_128_GCM),
                 RustlsCipherSuite::TLS13_AES_256_GCM_SHA384 => Some(&QUIC_AES_256_GCM),
@@ -257,6 +307,73 @@ pub fn pure_rust_quic_provider_for_suite(suite: CipherSuite) -> CryptoProvider {
         CipherSuite::ChaCha20Poly1305Sha256 => RustlsCipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
     };
     let mut provider = pure_rust_quic_provider();
+    provider.cipher_suites.retain(|cs| cs.suite() == target);
+    provider
+}
+
+#[cfg(feature = "hw-crypto")]
+fn hw_quic_enabled_suites() -> &'static [SupportedCipherSuite] {
+    static SUITES: OnceLock<&'static [SupportedCipherSuite]> = OnceLock::new();
+    SUITES.get_or_init(|| {
+        let base = rustls_graviola::default_provider();
+        let mut out = Vec::with_capacity(3);
+        for cs in base.cipher_suites {
+            let SupportedCipherSuite::Tls13(tls13) = cs else {
+                continue;
+            };
+            let quic_alg: Option<&'static dyn RustlsQuicAlg> = match tls13.common.suite {
+                RustlsCipherSuite::TLS13_AES_128_GCM_SHA256 => Some(&HW_QUIC_AES_128_GCM),
+                RustlsCipherSuite::TLS13_AES_256_GCM_SHA384 => Some(&HW_QUIC_AES_256_GCM),
+                RustlsCipherSuite::TLS13_CHACHA20_POLY1305_SHA256 => {
+                    Some(&HW_QUIC_CHACHA20_POLY1305)
+                }
+                _ => None,
+            };
+            if let Some(alg) = quic_alg {
+                let leaked: &'static Tls13CipherSuite = Box::leak(Box::new(Tls13CipherSuite {
+                    common: rustls::CipherSuiteCommon {
+                        suite: tls13.common.suite,
+                        hash_provider: tls13.common.hash_provider,
+                        confidentiality_limit: tls13.common.confidentiality_limit,
+                    },
+                    hkdf_provider: tls13.hkdf_provider,
+                    aead_alg: tls13.aead_alg,
+                    quic: Some(alg),
+                }));
+                out.push(SupportedCipherSuite::Tls13(leaked));
+            }
+        }
+        Box::leak(out.into_boxed_slice())
+    })
+}
+
+/// Returns an opt-in hardware-accelerated `rustls::crypto::CryptoProvider` backed by
+/// `rustls-graviola` (inline-assembly AES-NI/AVX2/VAES/NEON + `s2n-bignum`, zero C dependencies)
+/// paired with `quic-crypto`'s hardware-accelerated QUIC AEAD keys.
+///
+/// Automatically falls back to [`pure_rust_quic_provider`] if the host CPU does not support the
+/// required hardware instructions at runtime.
+#[cfg(feature = "hw-crypto")]
+#[must_use]
+pub fn hardware_accelerated_quic_provider() -> CryptoProvider {
+    if !quic_crypto::is_hw_crypto_cpu_supported() {
+        return pure_rust_quic_provider();
+    }
+    let mut provider = rustls_graviola::default_provider();
+    provider.cipher_suites = hw_quic_enabled_suites().to_vec();
+    provider
+}
+
+/// Returns an opt-in hardware-accelerated QUIC `CryptoProvider` pinned to a single [`CipherSuite`].
+#[cfg(feature = "hw-crypto")]
+#[must_use]
+pub fn hardware_accelerated_quic_provider_for_suite(suite: CipherSuite) -> CryptoProvider {
+    let target = match suite {
+        CipherSuite::Aes128GcmSha256 => RustlsCipherSuite::TLS13_AES_128_GCM_SHA256,
+        CipherSuite::Aes256GcmSha384 => RustlsCipherSuite::TLS13_AES_256_GCM_SHA384,
+        CipherSuite::ChaCha20Poly1305Sha256 => RustlsCipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+    };
+    let mut provider = hardware_accelerated_quic_provider();
     provider.cipher_suites.retain(|cs| cs.suite() == target);
     provider
 }

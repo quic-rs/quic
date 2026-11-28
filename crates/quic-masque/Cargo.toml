@@ -9,9 +9,10 @@ description = "Sans-I/O MASQUE (CONNECT-UDP RFC 9298 and CONNECT-IP RFC 9484) di
 
 [features]
 default = ["std"]
-std = ["quic-core/std", "quic-h3/std"]
+std = ["quic-buf/std", "quic-core/std", "quic-h3/std"]
 
 [dependencies]
+quic-buf.workspace = true
 quic-core.workspace = true
 quic-h3.workspace = true
 

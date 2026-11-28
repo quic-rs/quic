@@ -462,6 +462,29 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
             }
         }
 
+        // 7b. Zero-copy SlabPool RX->TX RFC 9221 DATAGRAM fast path when no control/stream
+        // frames were packed into `w` and a validated, cwnd-open path exists (RFC 9221 §5).
+        if w.written() == 0
+            && !tracker_full
+            && self.state.is_established()
+            && let Some(open_path) = selected_path
+            && let Some((path_hint, buf, dg_len)) = self.tx_datagram_bufs.pop()
+        {
+            let mut dg_path = open_path;
+            if let Some(hint) = path_hint
+                && self
+                    .paths
+                    .get(hint)
+                    .is_some_and(|p| p.state.is_validated() && p.can_send_cwnd(max_dgram))
+                && self.app_space(hint).is_none_or(|sp| !sp.sent.is_full())
+            {
+                dg_path = hint;
+            }
+            return self
+                .emit_pooled_datagram(pool, dg_path, now, buf, usize::from(dg_len))
+                .map(Some);
+        }
+
         // 8. PTO probe PING on `target_path` if needed.
         if let Some(sp) = self.app_space_mut(target_path)
             && sp.pto_probe
@@ -481,6 +504,7 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
         // 9. RFC 8899 DPLPMTUD probe packet when idle and cwnd/slot permits.
         if w.written() == 0
             && !tracker_full
+            && selected_path.is_some()
             && self.state.is_established()
             && let Some(probe_size) = self.pmtud.poll_probe(now)
         {
@@ -537,5 +561,155 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
             tags,
         )
         .map(Some)
+    }
+
+    /// Seals an owned `SlabPool` datagram buffer directly in place with a 1-RTT Short Header and
+    /// RFC 9221 `DATAGRAM` (`0x30`) frame prefix, returning a `TxDatagram` carrying the exact same
+    /// `BufId` whenever headroom and tailroom suffice (or transparently falling back to
+    /// `emit_packet` and releasing `buf` otherwise). On any error, `buf` is always released back
+    /// to `pool` so slab slots never leak.
+    fn emit_pooled_datagram<const SLOTS: usize, const SLOT_SIZE: usize>(
+        &mut self,
+        pool: &SlabPool<SLOTS, SLOT_SIZE>,
+        path_id: crate::multipath::PathId,
+        now: InstantNs,
+        buf: quic_buf::BufId,
+        dg_len: usize,
+    ) -> Result<TxDatagram, CoreError> {
+        let (pn, largest_acked) = match self.ensure_app_space(path_id) {
+            Ok(sp) => (sp.next_pn, sp.sent.largest_acked()),
+            Err(e) => {
+                let _ = pool.release(buf);
+                return Err(e);
+            }
+        };
+        let pn_len = crate::packet::encoded_pn_len(pn, largest_acked);
+        let dcid = self.config.remote_cid;
+        let header_len = 1 + dcid.len() + pn_len;
+        // RFC 9221 §4: `0x30` DATAGRAM has no length field and extends to the end of the packet,
+        // so any HP minimum-sample PADDING (`0x00`) MUST be prepended BEFORE `0x30`, never after.
+        let min_pad = 4usize.saturating_sub(pn_len + 1 + dg_len);
+        let plaintext_len = min_pad + 1 + dg_len;
+        let total_needed = header_len + plaintext_len + quic_crypto::AEAD_TAG_LEN;
+        let max_pkt = self.config.max_datagram_size.min(SLOT_SIZE);
+
+        let can_seal_in_place = match pool.view(buf) {
+            Ok(v) => {
+                let active_len = dg_len.min(v.len());
+                active_len == dg_len
+                    && total_needed <= max_pkt
+                    && v.headroom() > header_len + min_pad
+                    && v.tailroom() >= quic_crypto::AEAD_TAG_LEN
+            }
+            Err(e) => {
+                let _ = pool.release(buf);
+                return Err(e.into());
+            }
+        };
+
+        if !can_seal_in_place {
+            let mut tmp = [0u8; MAX_PACKET_PLAINTEXT];
+            let copy_res = (|| -> Result<usize, CoreError> {
+                let v = pool.view(buf)?;
+                let n = dg_len.min(v.len());
+                let mut w = BufWriter::new(&mut tmp);
+                Frame::Datagram { data: &v[..n] }.encode(&mut w)?;
+                Ok(w.written())
+            })();
+            let _ = pool.release(buf);
+            let copy_len = copy_res?;
+            return self.emit_packet(
+                pool,
+                PacketNumberSpace::ApplicationData,
+                path_id,
+                now,
+                &tmp[..copy_len],
+                true,
+                SentPacketFrames::new(pn),
+            );
+        }
+
+        let seal_res = (|| -> Result<usize, CoreError> {
+            let keys = self.app_tx.as_ref().ok_or(CoreError::KeysUnavailable)?;
+            let mut view = pool.view_mut(buf)?;
+            view.truncate(dg_len);
+            view.prepend(&[0x30])?;
+            if min_pad > 0 {
+                let pad = [0u8; 4];
+                view.prepend(&pad[..min_pad])?;
+            }
+            let zero_hdr = [0u8; 25];
+            view.prepend(&zero_hdr[..header_len])?;
+            view.extend_tail(quic_crypto::AEAD_TAG_LEN)?;
+            crate::packet::seal_short_packet_in_place_for_path(
+                view.as_mut_slice(),
+                dcid,
+                false,
+                self.tx_key_phase,
+                path_id.as_u32(),
+                pn,
+                pn_len,
+                plaintext_len,
+                keys,
+            )
+        })();
+        let written = match seal_res {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = pool.release(buf);
+                return Err(e);
+            }
+        };
+
+        let (tx_time, delivered_at_send, delivered_time_at_send) =
+            if let Some(p) = self.paths.get_mut(path_id) {
+                use crate::cc::CongestionController;
+                let d_bytes = p.cc.delivered_bytes();
+                let d_time = p.cc.delivered_time();
+                let pacing = Some(p.cc.schedule_tx_time(now, written as u64));
+                p.stats.tx_packets += 1;
+                p.stats.tx_bytes = p.stats.tx_bytes.saturating_add(written as u64);
+                p.cc.on_packet_sent(now, written as u64);
+                p.bytes_in_flight = p.bytes_in_flight.saturating_add(written as u64);
+                (pacing, d_bytes, d_time)
+            } else {
+                (None, 0, now)
+            };
+
+        let sent_pkt = crate::recovery::SentPacket {
+            packet_number: pn,
+            sent_time: now,
+            sent_bytes: written as u32,
+            ack_eliciting: true,
+            path_id,
+            delivered_at_send,
+            delivered_time_at_send,
+        };
+        if let Some(sp) = self.app_space_mut(path_id) {
+            sp.next_pn = pn.saturating_add(1);
+            if sp.sent.on_packet_sent(sent_pkt).is_ok() {
+                sp.frames.insert(SentPacketFrames::new(pn));
+            } else if let Some(p) = self.paths.get_mut(path_id) {
+                p.bytes_in_flight = p.bytes_in_flight.saturating_sub(written as u64);
+            }
+        }
+        self.metrics.packets_sent = self.metrics.packets_sent.saturating_add(1);
+        self.metrics.bytes_sent = self.metrics.bytes_sent.saturating_add(written as u64);
+        self.record_qlog(crate::qlog::QlogEvent::PacketSent {
+            time: now,
+            space: PacketNumberSpace::ApplicationData,
+            path_id,
+            pn,
+            bytes: written as u16,
+            is_zero_rtt: false,
+        });
+
+        Ok(TxDatagram {
+            buf,
+            len: written as u16,
+            path_id: path_id.as_u32(),
+            tx_time,
+            ecn: quic_buf::EcnCodepoint::Ect0,
+        })
     }
 }

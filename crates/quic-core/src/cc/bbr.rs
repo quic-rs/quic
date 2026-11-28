@@ -1,188 +1,27 @@
-//! Pluggable congestion control and explicit BBRv3 state machine with `SO_TXTIME` pacing.
+//! Pure-Rust `#![no_std]` BBRv3 congestion controller implementation (`draft-ietf-ccwg-bbr`).
 
 use quic_buf::{DurationNs, InstantNs, PacingTime};
 
-/// Default QUIC maximum datagram size (RFC 9000 §14.1: 1200 bytes).
-pub const DEFAULT_MSS: u64 = 1200;
+use super::{BbrPhase, CongestionController, DEFAULT_MSS, ProbeBwCycle, WindowedMax, mul_ratio};
 
-/// Minimum congestion window in packets (BBRv3 `cwnd_min_target = 4 * MSS`).
 const MIN_CWND_PACKETS: u64 = 4;
-
-/// Initial congestion window in packets (RFC 9002 §7.2: 10 * MSS).
 const INITIAL_CWND_PACKETS: u64 = 10;
-
-/// Fixed-point denominator for rational gains (`100 = 1.00x`).
 const GAIN_UNIT: u64 = 100;
-
-/// BBRv3 Startup pacing gain (`2.77x`).
 const STARTUP_PACING_GAIN: u64 = 277;
-
-/// BBRv3 Startup cwnd gain (`2.00x`).
 const STARTUP_CWND_GAIN: u64 = 200;
-
-/// BBRv3 Drain pacing gain (`0.35x`, inverse of ~2.89).
 const DRAIN_PACING_GAIN: u64 = 35;
-
-/// BBRv3 ProbeBW Down pacing gain (`0.90x`).
 const PROBE_BW_DOWN_GAIN: u64 = 90;
-
-/// BBRv3 ProbeBW Cruise / Refill pacing gain (`1.00x`).
 const PROBE_BW_CRUISE_GAIN: u64 = 100;
-
-/// BBRv3 ProbeBW Up pacing gain (`1.25x`).
 const PROBE_BW_UP_GAIN: u64 = 125;
-
-/// BBRv3 ProbeBW cwnd gain (`2.00x`).
 const PROBE_BW_CWND_GAIN: u64 = 200;
-
-/// BBRv3 loss / ECN multiplicative decrease factor (`beta = 0.70`).
+const PROBE_BW_UP_CWND_GAIN: u64 = 225;
 const BBR_BETA_NUM: u64 = 70;
-
-/// BBRv3 inflight headroom factor (`0.85`).
 const BBR_HEADROOM_NUM: u64 = 85;
-
-/// BBRv3 ProbeRTT expiration interval (5 seconds).
+const BBR_LOSS_THRESH_PCT: u64 = 2;
+const BBR_STARTUP_FULL_LOSS_CNT: u32 = 6;
 const PROBE_RTT_INTERVAL: DurationNs = DurationNs::from_secs(5);
-
-/// BBRv3 ProbeRTT dwell duration (200 ms).
 const PROBE_RTT_DURATION: DurationNs = DurationNs::from_millis(200);
-
-/// Number of rounds without ≥25% bandwidth growth before exiting Startup.
 const FULL_BW_ROUNDS_THRESHOLD: u32 = 3;
-
-/// Pluggable congestion control interface feeding both window limits and EDT pacing.
-pub trait CongestionController {
-    /// Invoked whenever a congestion-controlled packet of `bytes` is sent at `now`.
-    fn on_packet_sent(&mut self, now: InstantNs, bytes: u64);
-
-    /// Invoked upon receiving an ACK covering `acked_bytes` with optional delivery-rate sample.
-    fn on_ack(
-        &mut self,
-        now: InstantNs,
-        acked_bytes: u64,
-        bytes_in_flight: u64,
-        rtt: DurationNs,
-        delivered_at_send: u64,
-        delivered_time_at_send: InstantNs,
-    );
-
-    /// Invoked when packets totaling `lost_bytes` are declared lost.
-    fn on_loss(&mut self, now: InstantNs, lost_bytes: u64, bytes_in_flight: u64);
-
-    /// Invoked when the peer reports an increase of `ce_delta` ECN-CE marked packets.
-    fn on_ecn_ce(&mut self, now: InstantNs, ce_delta: u64, bytes_in_flight: u64);
-
-    /// Returns the current congestion window in bytes.
-    fn cwnd(&self) -> u64;
-
-    /// Returns the current target pacing rate in bytes per second.
-    fn pacing_rate_bps(&self) -> u64;
-
-    /// Computes and reserves the Earliest Departure Time (`SO_TXTIME`) for an outgoing packet
-    /// of `packet_bytes` transmitted at or after `now`.
-    fn schedule_tx_time(&mut self, now: InstantNs, packet_bytes: u64) -> PacingTime;
-}
-
-/// Sub-states of BBRv3's `ProbeBw` phase (draft-ietf-ccwg-bbr).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProbeBwCycle {
-    /// Draining queue built during `Startup` or `Up` (`pacing_gain = 0.90`).
-    Down,
-    /// Cruising safely below `inflight_hi` with headroom (`pacing_gain = 1.00`).
-    Cruise,
-    /// Refilling pipe before probing upward (`pacing_gain = 1.00`).
-    Refill,
-    /// Probing for additional bottleneck bandwidth (`pacing_gain = 1.25`).
-    Up,
-}
-
-/// Explicit BBRv3 top-level phase state machine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BbrPhase {
-    /// Exponential bandwidth search (`pacing_gain = 2.77`, `cwnd_gain = 2.0`).
-    Startup,
-    /// Draining Startup excess queue down to BDP (`pacing_gain = 0.35`).
-    Drain,
-    /// Steady-state bandwidth probing cycle.
-    ProbeBw(ProbeBwCycle),
-    /// Periodic low-inflight RTT probe (`4 * MSS` for 200 ms every 5 s).
-    ProbeRtt {
-        /// Timestamp when the ProbeRTT dwell completes.
-        done_at: InstantNs,
-    },
-}
-
-/// Fixed-size windowed maximum filter (`#![no_std]`, zero allocation) tracking peak
-/// bandwidth samples across recent rounds.
-#[derive(Debug, Clone, Copy)]
-struct WindowedMax<const N: usize> {
-    samples: [(u64, u64); N], // (round, value)
-    len: usize,
-    window: u64,
-}
-
-impl<const N: usize> WindowedMax<N> {
-    const fn new(window: u64) -> Self {
-        Self {
-            samples: [(0, 0); N],
-            len: 0,
-            window,
-        }
-    }
-
-    fn update(&mut self, round: u64, value: u64) {
-        // Evict entries older than `window` rounds.
-        let mut write = 0;
-        for i in 0..self.len {
-            let (r, v) = self.samples[i];
-            if round.saturating_sub(r) <= self.window {
-                self.samples[write] = (r, v);
-                write += 1;
-            }
-        }
-        self.len = write;
-
-        // Replace smallest or append if room remains.
-        if self.len < N {
-            self.samples[self.len] = (round, value);
-            self.len += 1;
-        } else {
-            let mut min_idx = 0;
-            for i in 1..N {
-                if self.samples[i].1 < self.samples[min_idx].1 {
-                    min_idx = i;
-                }
-            }
-            if value >= self.samples[min_idx].1 {
-                self.samples[min_idx] = (round, value);
-            }
-        }
-    }
-
-    fn best(&self) -> u64 {
-        let mut max_val = 0u64;
-        for &(_, val) in self.samples.iter().take(self.len) {
-            if val > max_val {
-                max_val = val;
-            }
-        }
-        max_val
-    }
-}
-
-/// Overflow-safe `(val * num) / den` using 128-bit intermediate arithmetic.
-#[inline]
-const fn mul_ratio(val: u64, num: u64, den: u64) -> u64 {
-    if den == 0 {
-        return u64::MAX;
-    }
-    let prod = (val as u128 * num as u128) / (den as u128);
-    if prod > u64::MAX as u128 {
-        u64::MAX
-    } else {
-        prod as u64
-    }
-}
 
 /// Pure-Rust `#![no_std]` BBRv3 congestion controller with built-in EDT (`SO_TXTIME`) pacer.
 #[derive(Debug, Clone)]
@@ -204,6 +43,9 @@ pub struct BbrV3 {
     bw_lo: u64,
     min_rtt: DurationNs,
     min_rtt_stamp: InstantNs,
+    extra_acked_filter: WindowedMax<10>,
+    ack_epoch_time: InstantNs,
+    ack_epoch_acked: u64,
 
     // Startup full-bandwidth detector.
     full_bw: u64,
@@ -214,6 +56,17 @@ pub struct BbrV3 {
     inflight_hi: u64,
     inflight_lo: u64,
     loss_in_round: bool,
+    loss_reacted_in_round: bool,
+    acked_in_round: u64,
+    lost_in_round: u64,
+    loss_events_in_round: u32,
+    round_inflight_peak: u64,
+    bw_latest: u64,
+    inflight_latest: u64,
+    last_ack_time: InstantNs,
+    last_ack_bytes: u64,
+    probe_up_rounds: u32,
+    probe_up_bw: u64,
     cycle_stamp: InstantNs,
     rounds_in_cycle: u32,
 }
@@ -230,7 +83,6 @@ impl BbrV3 {
     pub fn new(mss: u64, now: InstantNs) -> Self {
         let mss = mss.max(1200);
         let initial_cwnd = INITIAL_CWND_PACKETS * mss;
-        // Initial pacing rate: ~10 packets / 333ms * 2.77 ≈ 100 KB/s (conservative bootstrap).
         let initial_bw = (initial_cwnd * 1_000) / 333;
         let initial_pacing = (initial_bw * STARTUP_PACING_GAIN) / GAIN_UNIT;
 
@@ -248,12 +100,26 @@ impl BbrV3 {
             bw_lo: u64::MAX,
             min_rtt: DurationNs::from_millis(333),
             min_rtt_stamp: now,
+            extra_acked_filter: WindowedMax::new(10),
+            ack_epoch_time: now,
+            ack_epoch_acked: 0,
             full_bw: 0,
             full_bw_count: 0,
             full_bw_reached: false,
             inflight_hi: u64::MAX,
             inflight_lo: u64::MAX,
             loss_in_round: false,
+            loss_reacted_in_round: false,
+            acked_in_round: 0,
+            lost_in_round: 0,
+            loss_events_in_round: 0,
+            round_inflight_peak: initial_cwnd,
+            bw_latest: 0,
+            inflight_latest: 0,
+            last_ack_time: now,
+            last_ack_bytes: 0,
+            probe_up_rounds: 0,
+            probe_up_bw: 0,
             cycle_stamp: now,
             rounds_in_cycle: 0,
         }
@@ -282,7 +148,9 @@ impl BbrV3 {
     pub fn estimated_bw_bps(&self) -> u64 {
         let hi = self.max_bw_filter.best();
         if hi == 0 {
-            return (INITIAL_CWND_PACKETS * self.mss * 1_000) / 333;
+            let rtt_ns = self.min_rtt.as_nanos().max(1_000_000);
+            let num = u128::from(INITIAL_CWND_PACKETS.saturating_mul(self.mss)) * 1_000_000_000u128;
+            return (num / u128::from(rtt_ns)).min(u128::from(u64::MAX)) as u64;
         }
         hi.min(self.bw_lo)
     }
@@ -316,15 +184,36 @@ impl BbrV3 {
     fn cwnd_gain(&self) -> u64 {
         match self.phase {
             BbrPhase::Startup => STARTUP_CWND_GAIN,
+            BbrPhase::ProbeBw(ProbeBwCycle::Up) => PROBE_BW_UP_CWND_GAIN,
             BbrPhase::Drain | BbrPhase::ProbeBw(_) => PROBE_BW_CWND_GAIN,
             BbrPhase::ProbeRtt { .. } => GAIN_UNIT,
         }
     }
 
+    fn update_extra_acked(&mut self, now: InstantNs, acked_bytes: u64) {
+        let bw = self.estimated_bw_bps();
+        let epoch_ns = now
+            .saturating_duration_since(self.ack_epoch_time)
+            .as_nanos();
+        let expected = ((u128::from(bw) * u128::from(epoch_ns)) / 1_000_000_000u128)
+            .min(u128::from(u64::MAX)) as u64;
+        if self.ack_epoch_acked <= expected || epoch_ns > self.min_rtt.as_nanos().saturating_mul(2)
+        {
+            self.ack_epoch_time = now;
+            self.ack_epoch_acked = acked_bytes;
+        } else {
+            self.ack_epoch_acked = self.ack_epoch_acked.saturating_add(acked_bytes);
+        }
+        let extra = self
+            .ack_epoch_acked
+            .saturating_sub(expected)
+            .min(self.bdp());
+        self.extra_acked_filter.update(self.round_count, extra);
+    }
+
     fn recompute_rates_and_cwnd(&mut self) {
         let bw = self.estimated_bw_bps();
         let paced = mul_ratio(bw, self.pacing_gain(), GAIN_UNIT);
-        // Apply 1% pacing margin to prevent standing queue buildup.
         self.pacing_rate_bps = mul_ratio(paced, 99, 100).max(self.mss.saturating_mul(10));
 
         let min_cwnd = MIN_CWND_PACKETS.saturating_mul(self.mss);
@@ -335,11 +224,15 @@ impl BbrV3 {
         }
 
         let target_bdp = mul_ratio(self.bdp(), self.cwnd_gain(), GAIN_UNIT);
-        // Add 3 * MSS quantization allowance for delayed ACKs / GSO bursts.
-        let mut target_cwnd = target_bdp.saturating_add(3u64.saturating_mul(self.mss));
+        let extra_acked = if self.full_bw_reached {
+            self.extra_acked_filter.best().min(self.bdp())
+        } else {
+            0
+        };
+        let mut target_cwnd = target_bdp
+            .saturating_add(extra_acked)
+            .saturating_add(3u64.saturating_mul(self.mss));
 
-        // During ProbeBw::Up, allow probing above `inflight_hi` so BBRv3 can discover
-        // newly freed bottleneck capacity instead of remaining pinned after transient loss.
         if self.inflight_hi < u64::MAX && !matches!(self.phase, BbrPhase::ProbeBw(ProbeBwCycle::Up))
         {
             let hi_cap = if matches!(self.phase, BbrPhase::ProbeBw(ProbeBwCycle::Cruise)) {
@@ -361,7 +254,6 @@ impl BbrV3 {
             return;
         }
         let bw = self.max_bw_filter.best();
-        // Check for ≥ 25% bandwidth increase (`bw >= 1.25 * full_bw`).
         if bw >= mul_ratio(self.full_bw, 125, 100) && bw > 0 {
             self.full_bw = bw;
             self.full_bw_count = 0;
@@ -374,7 +266,6 @@ impl BbrV3 {
     }
 
     fn advance_phase(&mut self, now: InstantNs, bytes_in_flight: u64, round_start: bool) {
-        // Check ProbeRTT expiration (only after Startup/Drain or when stale for 5s).
         if !matches!(self.phase, BbrPhase::ProbeRtt { .. })
             && now.saturating_duration_since(self.min_rtt_stamp) >= PROBE_RTT_INTERVAL
         {
@@ -433,20 +324,37 @@ impl BbrV3 {
                             self.phase = BbrPhase::ProbeBw(ProbeBwCycle::Up);
                             self.cycle_stamp = now;
                             self.rounds_in_cycle = 0;
+                            self.probe_up_rounds = 0;
+                            self.probe_up_bw = self.max_bw_filter.best();
                         }
                     }
                     ProbeBwCycle::Up => {
-                        if self.rounds_in_cycle >= 1
-                            && (bytes_in_flight >= mul_ratio(bdp, 125, 100)
-                                || self.rounds_in_cycle >= 2)
+                        if round_start && !self.loss_in_round {
+                            if self.inflight_hi < u64::MAX {
+                                let step = self
+                                    .mss
+                                    .saturating_mul(1u64 << self.probe_up_rounds.min(10));
+                                self.inflight_hi = self.inflight_hi.saturating_add(step);
+                                self.probe_up_rounds = self.probe_up_rounds.saturating_add(1);
+                            }
+                            let cur_bw = self.max_bw_filter.best();
+                            if cur_bw >= mul_ratio(self.probe_up_bw, 115, 100) && cur_bw > 0 {
+                                self.probe_up_bw = cur_bw;
+                                self.rounds_in_cycle = 1;
+                            }
+                        }
+                        let reached_target = bytes_in_flight >= mul_ratio(bdp, 125, 100);
+                        let max_up_rounds = if self.inflight_hi < u64::MAX { 4 } else { 3 };
+                        if self.rounds_in_cycle >= 2
+                            && (reached_target || self.rounds_in_cycle >= max_up_rounds)
                         {
-                            // A clean ProbeBw::Up cycle without loss/ECN lifts `inflight_hi`.
                             if !self.loss_in_round {
                                 self.inflight_hi = u64::MAX;
                             }
                             self.phase = BbrPhase::ProbeBw(ProbeBwCycle::Down);
                             self.cycle_stamp = now;
                             self.rounds_in_cycle = 0;
+                            self.probe_up_rounds = 0;
                         }
                     }
                 }
@@ -466,19 +374,63 @@ impl BbrV3 {
         }
     }
 
-    fn react_to_congestion(&mut self, now: InstantNs, bytes_in_flight: u64) {
+    fn loss_rate_exceeds_thresh(&self) -> bool {
+        let denom = self
+            .acked_in_round
+            .saturating_add(self.lost_in_round)
+            .max(self.round_inflight_peak)
+            .max(self.cwnd);
+        self.lost_in_round.saturating_mul(100) > denom.saturating_mul(BBR_LOSS_THRESH_PCT)
+    }
+
+    fn is_startup_loss_too_high(&self) -> bool {
+        self.loss_rate_exceeds_thresh()
+            && (self.loss_events_in_round >= BBR_STARTUP_FULL_LOSS_CNT
+                || self.lost_in_round >= u64::from(BBR_STARTUP_FULL_LOSS_CNT) * self.mss)
+    }
+
+    fn is_probe_loss_too_high(&self) -> bool {
+        self.loss_rate_exceeds_thresh()
+    }
+
+    fn react_to_congestion(&mut self, now: InstantNs, prior_inflight: u64, explicit_ecn: bool) {
         self.loss_in_round = true;
         let min_cwnd = MIN_CWND_PACKETS.saturating_mul(self.mss);
-        let current_bw = self.estimated_bw_bps();
-        // BBRv3 bounds both bw_lo and inflight_lo by beta (0.70).
-        let reduced_bw =
-            mul_ratio(current_bw, BBR_BETA_NUM, GAIN_UNIT).max(self.mss.saturating_mul(10));
-        self.bw_lo = self.bw_lo.min(reduced_bw);
 
-        let reduced_inflight =
-            mul_ratio(bytes_in_flight.max(self.cwnd), BBR_BETA_NUM, GAIN_UNIT).max(min_cwnd);
-        self.inflight_lo = self.inflight_lo.min(reduced_inflight);
-        self.inflight_hi = self.inflight_hi.min(bytes_in_flight.max(min_cwnd));
+        if !self.loss_reacted_in_round {
+            self.loss_reacted_in_round = true;
+            let base_bw = if self.bw_lo < u64::MAX {
+                self.bw_lo
+            } else {
+                self.estimated_bw_bps()
+            };
+            let reduced_bw = mul_ratio(base_bw, BBR_BETA_NUM, GAIN_UNIT)
+                .max(self.bw_latest)
+                .max(self.mss.saturating_mul(10));
+            self.bw_lo = self.bw_lo.min(reduced_bw);
+
+            let base_inflight = if self.inflight_lo < u64::MAX {
+                self.inflight_lo
+            } else {
+                prior_inflight.max(self.cwnd)
+            };
+            let reduced_inflight = mul_ratio(base_inflight, BBR_BETA_NUM, GAIN_UNIT)
+                .max(self.inflight_latest)
+                .max(min_cwnd);
+            self.inflight_lo = self.inflight_lo.min(reduced_inflight);
+        }
+
+        // Per `draft-ietf-ccwg-bbr` §4.3.3.3, only tighten `inflight_hi` during active probing
+        // or explicit ECN so buffer-filling competitors cannot ratchet BBRv3 down during Cruise.
+        let target_hi = prior_inflight.max(min_cwnd);
+        if explicit_ecn
+            || matches!(
+                self.phase,
+                BbrPhase::Startup | BbrPhase::ProbeBw(ProbeBwCycle::Refill | ProbeBwCycle::Up)
+            )
+        {
+            self.inflight_hi = self.inflight_hi.min(target_hi);
+        }
 
         if matches!(self.phase, BbrPhase::Startup) {
             self.full_bw_reached = true;
@@ -487,6 +439,7 @@ impl BbrV3 {
             self.phase = BbrPhase::ProbeBw(ProbeBwCycle::Down);
             self.cycle_stamp = now;
             self.rounds_in_cycle = 0;
+            self.probe_up_rounds = 0;
         }
         self.recompute_rates_and_cwnd();
     }
@@ -512,7 +465,6 @@ impl CongestionController for BbrV3 {
             return;
         }
 
-        // Update min_rtt tracker.
         if !rtt.is_zero() && (rtt <= self.min_rtt || self.delivered_bytes == 0) {
             self.min_rtt = rtt;
             self.min_rtt_stamp = now;
@@ -520,21 +472,31 @@ impl CongestionController for BbrV3 {
 
         self.delivered_bytes = self.delivered_bytes.saturating_add(acked_bytes);
         self.delivered_time = now;
+        self.last_ack_time = now;
+        self.last_ack_bytes = acked_bytes;
 
-        // Detect packet-timed round boundary.
         let mut round_start = false;
         if delivered_at_send >= self.next_round_delivered {
             self.next_round_delivered = self.delivered_bytes;
             self.round_count += 1;
             round_start = true;
-            // Relax lower bounds once per clean round in ProbeBw.
             if matches!(self.phase, BbrPhase::ProbeBw(_)) {
                 self.bw_lo = u64::MAX;
                 self.inflight_lo = u64::MAX;
             }
+            self.acked_in_round = 0;
+            self.lost_in_round = 0;
+            self.loss_events_in_round = 0;
+            self.round_inflight_peak = bytes_in_flight.saturating_add(acked_bytes);
+            self.bw_latest = 0;
+            self.inflight_latest = 0;
+            self.loss_reacted_in_round = false;
         }
+        self.acked_in_round = self.acked_in_round.saturating_add(acked_bytes);
+        self.round_inflight_peak = self
+            .round_inflight_peak
+            .max(bytes_in_flight.saturating_add(acked_bytes));
 
-        // Compute delivery rate = (delivered - delivered_at_send) / interval.
         let delta_bytes = self.delivered_bytes.saturating_sub(delivered_at_send);
         let interval = now
             .saturating_duration_since(delivered_time_at_send)
@@ -543,27 +505,67 @@ impl CongestionController for BbrV3 {
             let bw_bps = ((delta_bytes as u128 * 1_000_000_000u128) / interval.as_nanos() as u128)
                 .min(u64::MAX as u128) as u64;
             self.max_bw_filter.update(self.round_count, bw_bps);
+            self.bw_latest = self.bw_latest.max(bw_bps);
+            self.inflight_latest = self.inflight_latest.max(delta_bytes);
         }
 
+        self.update_extra_acked(now, acked_bytes);
         self.advance_phase(now, bytes_in_flight, round_start);
         if round_start {
             self.loss_in_round = false;
         }
+        let prev_rate = self.pacing_rate_bps;
         self.recompute_rates_and_cwnd();
+        if self.pacing_rate_bps > prev_rate {
+            let max_horizon = now.saturating_add(DurationNs::from_millis(2));
+            if self.next_pacing_time > max_horizon {
+                self.next_pacing_time = max_horizon;
+            }
+        }
     }
 
     fn on_loss(&mut self, now: InstantNs, lost_bytes: u64, bytes_in_flight: u64) {
         if lost_bytes == 0 {
             return;
         }
-        self.react_to_congestion(now, bytes_in_flight);
+        self.lost_in_round = self.lost_in_round.saturating_add(lost_bytes);
+        self.loss_events_in_round = self.loss_events_in_round.saturating_add(1);
+
+        let acked_with_loss = if self.last_ack_time == now {
+            self.last_ack_bytes
+        } else {
+            0
+        };
+        let prior_inflight = bytes_in_flight
+            .saturating_add(lost_bytes)
+            .saturating_add(acked_with_loss);
+        self.round_inflight_peak = self.round_inflight_peak.max(prior_inflight);
+
+        match self.phase {
+            BbrPhase::Startup => {
+                if self.is_startup_loss_too_high() {
+                    self.react_to_congestion(now, prior_inflight, false);
+                }
+            }
+            _ => {
+                if self.is_probe_loss_too_high() {
+                    self.react_to_congestion(now, prior_inflight, false);
+                }
+            }
+        }
     }
 
     fn on_ecn_ce(&mut self, now: InstantNs, ce_delta: u64, bytes_in_flight: u64) {
         if ce_delta == 0 {
             return;
         }
-        self.react_to_congestion(now, bytes_in_flight);
+        let acked_with_ecn = if self.last_ack_time == now {
+            self.last_ack_bytes
+        } else {
+            0
+        };
+        let prior_inflight = bytes_in_flight.saturating_add(acked_with_ecn);
+        self.react_to_congestion(now, prior_inflight, true);
     }
 
     fn cwnd(&self) -> u64 {
@@ -597,14 +599,12 @@ mod tests {
         let mut bbr = BbrV3::new(1200, InstantNs::ZERO);
         assert_eq!(bbr.phase(), BbrPhase::Startup);
 
-        // Simulate 5 rounds at constant ~10 MB/s bottleneck over 20ms RTT.
         let mut now = InstantNs::from_millis(20);
         let rtt = DurationNs::from_millis(20);
         for round in 0..8u64 {
             let deliv_send = bbr.delivered_bytes();
             let deliv_time = bbr.delivered_time();
             now += rtt;
-            // 200 KB delivered in 20ms = 10 MB/s.
             let inflight = if matches!(bbr.phase(), BbrPhase::Drain) {
                 bbr.bdp() / 2
             } else {
@@ -622,14 +622,12 @@ mod tests {
             bbr.phase()
         );
 
-        // Verify SO_TXTIME pacing timestamps are strictly monotonic and spaced.
         let t1 = bbr.schedule_tx_time(now, 1200);
         let t2 = bbr.schedule_tx_time(now, 1200);
         let t3 = bbr.schedule_tx_time(now, 1200);
         assert!(t2 > t1, "second paced packet must depart after first");
         assert!(t3 > t2, "third paced packet must depart after second");
 
-        // Verify ProbeRTT triggers after 5s without a new min_rtt.
         let later = now + DurationNs::from_secs(6);
         bbr.on_ack(
             later,
@@ -643,6 +641,45 @@ mod tests {
             matches!(bbr.phase(), BbrPhase::ProbeRtt { .. }),
             "BBRv3 must enter ProbeRTT after 5s, got {:?}",
             bbr.phase()
+        );
+    }
+
+    #[test]
+    fn bbrv3_reacts_to_single_packet_high_loss_rate_on_low_bdp_link() {
+        let mut bbr = BbrV3::new(1200, InstantNs::ZERO);
+        let mut now = InstantNs::from_millis(20);
+        let rtt = DurationNs::from_millis(20);
+
+        // Drive into ProbeBw(Up) on a small 10-MSS BDP link (cwnd << 50 * MSS).
+        for _ in 0..24 {
+            let deliv_send = bbr.delivered_bytes();
+            let deliv_time = bbr.delivered_time();
+            now += rtt;
+            let inflight = bbr.bdp().min(12_000);
+            bbr.on_ack(now, 12_000, inflight, rtt, deliv_send, deliv_time);
+            if matches!(bbr.phase(), BbrPhase::ProbeBw(ProbeBwCycle::Up)) {
+                break;
+            }
+        }
+        assert_eq!(
+            bbr.phase(),
+            BbrPhase::ProbeBw(ProbeBwCycle::Up),
+            "expected ProbeBw(Up) on low-BDP link"
+        );
+
+        // 1 lost packet out of 10 MSS (~10% loss >> 2% threshold) MUST trigger congestion response,
+        // tighten inflight_hi, and exit ProbeBw(Up) into ProbeBw(Down).
+        let cwnd_before = bbr.cwnd();
+        bbr.on_loss(now, 1200, 10_800);
+        assert_eq!(
+            bbr.phase(),
+            BbrPhase::ProbeBw(ProbeBwCycle::Down),
+            "10% loss during ProbeBw(Up) must transition to ProbeBw(Down)"
+        );
+        assert!(
+            bbr.cwnd() < cwnd_before,
+            "10% loss must reduce cwnd (before={cwnd_before}, after={})",
+            bbr.cwnd()
         );
     }
 }

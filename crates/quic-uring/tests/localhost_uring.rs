@@ -393,6 +393,7 @@ fn uring_driver_enforces_in_flight_guard_gso_delivery_exhaustion_and_clean_drop(
         enable_txtime: false,
         enable_gro: false,
         enable_gso: true,
+        enable_sendmsg_zc: true,
         prefer_io_uring: true,
     };
     let mut rx_drv = match UringDriver::<32, 2048>::bind(rx_cfg) {
@@ -788,4 +789,160 @@ fn uring_pbuf_ring_multishot_zero_copy_burst_gso_ipv6_and_clean_drop() {
         drop(tx6);
         drop(rx6);
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn uring_sendmsg_zc_receives_kernel_notifs_and_fallback_disables_zc() {
+    use quic_buf::{EcnCodepoint, TxDatagram};
+    use quic_uring::UringDriver;
+
+    let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+
+    // 1. Live IORING_OP_SENDMSG_ZC with IORING_CQE_F_NOTIF verification.
+    let mut rx_cfg = IoConfig::new(loopback);
+    rx_cfg.rx_ring_depth = 8;
+    let mut rx_drv: UringDriver<32, 2048> = UringDriver::bind(rx_cfg).expect("bind rx");
+
+    let mut tx_cfg = IoConfig::new(loopback);
+    tx_cfg.rx_ring_depth = 4;
+    tx_cfg.enable_sendmsg_zc = true;
+    let mut tx_drv: UringDriver<32, 2048> = UringDriver::bind(tx_cfg).expect("bind tx zc");
+    assert!(
+        tx_drv.capabilities().sendmsg_zc,
+        "expected IORING_OP_SENDMSG_ZC capability on Linux 6.1+ kernel"
+    );
+
+    const COUNT: usize = 8;
+    const PAYLOAD_LEN: usize = 1280;
+    let mut expected_seqs = Vec::with_capacity(COUNT);
+    for seq in 0..COUNT as u8 {
+        expected_seqs.push(seq);
+        let buf = tx_drv.pool().alloc().expect("alloc zc tx");
+        {
+            let mut v = tx_drv.pool().view_mut(buf).expect("view_mut zc tx");
+            let dst = v.extend_tail(PAYLOAD_LEN).expect("extend zc tx");
+            dst.fill(seq.wrapping_mul(29) ^ 0x5a);
+            dst[0] = seq;
+        }
+        tx_drv
+            .submit_send(
+                TxDatagram {
+                    buf,
+                    len: PAYLOAD_LEN as u16,
+                    path_id: 0,
+                    tx_time: None,
+                    ecn: EcnCodepoint::NotEct,
+                },
+                rx_drv.local_addr(),
+            )
+            .expect("submit sendmsg_zc");
+    }
+
+    let mut tx_done = 0usize;
+    let mut rx_seqs = Vec::new();
+    let mut out = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while (tx_done < COUNT || rx_seqs.len() < COUNT) && Instant::now() < deadline {
+        out.clear();
+        let _ = tx_drv.poll_completions(0, &mut out);
+        for ev in out.drain(..) {
+            if let IoCompletion::TxComplete { result, .. } = ev {
+                assert_eq!(result.expect("sendmsg_zc ok"), PAYLOAD_LEN);
+                tx_done += 1;
+            }
+        }
+        out.clear();
+        let _ = rx_drv.poll_completions(0, &mut out);
+        for ev in out.drain(..) {
+            if let IoCompletion::Rx(pkt) = ev {
+                {
+                    let view = rx_drv.pool().view(pkt.datagram.buf).expect("view rx");
+                    assert_eq!(view.len(), PAYLOAD_LEN);
+                    let seq = view[0];
+                    assert!(
+                        view[1..]
+                            .iter()
+                            .all(|&b| b == (seq.wrapping_mul(29) ^ 0x5a))
+                    );
+                    rx_seqs.push(seq);
+                }
+                let _ = rx_drv.pool().release(pkt.datagram.buf);
+            }
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+
+    assert_eq!(tx_done, COUNT, "all ZC sends must complete after NOTIF");
+    assert_eq!(
+        rx_seqs, expected_seqs,
+        "all ZC datagrams must arrive intact"
+    );
+    assert!(
+        tx_drv.sendmsg_zc_notifs() >= COUNT as u64,
+        "expected >= {COUNT} real kernel IORING_CQE_F_NOTIF completions, got {}",
+        tx_drv.sendmsg_zc_notifs()
+    );
+    assert_eq!(
+        tx_drv.pool().allocated_count(),
+        4,
+        "all TX SlabPool slots must be unpinned and released once NOTIF arrives"
+    );
+    drop(tx_drv);
+
+    // 2. Explicit opt-out (`enable_sendmsg_zc = false`) uses standard IORING_OP_SENDMSG.
+    let mut fb_cfg = IoConfig::new(loopback);
+    fb_cfg.rx_ring_depth = 4;
+    fb_cfg.enable_sendmsg_zc = false;
+    let mut fb_drv: UringDriver<32, 2048> = UringDriver::bind(fb_cfg).expect("bind tx fallback");
+    assert!(!fb_drv.capabilities().sendmsg_zc);
+
+    let buf = fb_drv.pool().alloc().expect("alloc fb");
+    {
+        let mut v = fb_drv.pool().view_mut(buf).expect("view_mut fb");
+        v.append(b"std-sendmsg-ok").expect("append fb");
+    }
+    fb_drv
+        .submit_send(
+            TxDatagram {
+                buf,
+                len: 14,
+                path_id: 0,
+                tx_time: None,
+                ecn: EcnCodepoint::NotEct,
+            },
+            rx_drv.local_addr(),
+        )
+        .expect("submit std sendmsg");
+
+    let mut fb_tx_ok = false;
+    let mut fb_rx = None;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while (!fb_tx_ok || fb_rx.is_none()) && Instant::now() < deadline {
+        out.clear();
+        let _ = fb_drv.poll_completions(0, &mut out);
+        for ev in out.drain(..) {
+            if let IoCompletion::TxComplete { result, .. } = ev {
+                assert_eq!(result.expect("std sendmsg ok"), 14);
+                fb_tx_ok = true;
+            }
+        }
+        out.clear();
+        let _ = rx_drv.poll_completions(0, &mut out);
+        for ev in out.drain(..) {
+            if let IoCompletion::Rx(pkt) = ev {
+                {
+                    let view = rx_drv.pool().view(pkt.datagram.buf).expect("view fb rx");
+                    fb_rx = Some(view.to_vec());
+                }
+                let _ = rx_drv.pool().release(pkt.datagram.buf);
+            }
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    assert!(fb_tx_ok);
+    assert_eq!(fb_rx.as_deref(), Some(b"std-sendmsg-ok".as_slice()));
+    assert_eq!(fb_drv.sendmsg_zc_notifs(), 0);
+    drop(fb_drv);
+    drop(rx_drv);
 }

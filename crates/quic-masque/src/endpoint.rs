@@ -3,7 +3,9 @@
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
-use quic_core::{Connection, StreamId};
+use quic_buf::{BufId, SlabPool};
+use quic_core::varint::{BufReader, BufWriter, VarInt};
+use quic_core::{Connection, Role, StreamDirection, StreamId};
 use quic_h3::{Capsule, H3Connection, H3Error, H3Event, H3Settings, Header};
 
 use crate::codec::{
@@ -208,6 +210,181 @@ impl MasqueEndpoint {
         let framed = encode_context_payload(CONTEXT_ID_RAW, payload)?;
         self.h3.send_datagram(conn, stream_id, &framed)?;
         Ok(())
+    }
+
+    /// Sends a UDP payload (CONNECT-UDP) or raw IP packet (CONNECT-IP) via RFC 9297 HTTP/3
+    /// Datagrams with Context ID `0`, prepending headers directly into `buf`'s [`SlabPool`]
+    /// headroom and transferring ownership of `buf` to `conn` with zero payload copies.
+    ///
+    /// On `Err(_)`, ownership of `buf` remains with the caller with its active payload restored
+    /// unchanged so retries never double-frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MasqueError`] if `stream_id` is unknown, `buf` lacks headroom for the HTTP/3
+    /// + MASQUE varint prefix, or datagram queueing fails.
+    pub fn send_packet_datagram_zero_copy<
+        const MAX_PATHS: usize,
+        const MAX_INFLIGHT: usize,
+        const SLOTS: usize,
+        const SLOT_SIZE: usize,
+    >(
+        &mut self,
+        conn: &mut Connection<MAX_PATHS, MAX_INFLIGHT>,
+        pool: &SlabPool<SLOTS, SLOT_SIZE>,
+        stream_id: StreamId,
+        buf: BufId,
+    ) -> Result<(), MasqueError> {
+        let (total_len, prefix_len) =
+            self.frame_datagram_in_place_with_prefix_len(pool, stream_id, buf)?;
+        if let Err(e) = conn.send_datagram_buf(None, buf, total_len) {
+            if let Ok(mut v) = pool.view_mut(buf) {
+                let _ = v.advance(prefix_len);
+            }
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    /// Strips the RFC 9297 HTTP/3 `quarter_stream_id` and MASQUE `Context ID` varints directly
+    /// in place inside `buf` using [`SlotViewMut::advance`](quic_buf::SlotViewMut::advance)
+    /// (zero payload copies), returning `(stream_id, context_id)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MasqueError::InvalidFormat`] on truncated varints,
+    /// [`MasqueError::UnsupportedContextId`] if Context ID is non-zero, or [`MasqueError::Pool`]
+    /// if `buf` is invalid.
+    pub fn strip_datagram_in_place<const SLOTS: usize, const SLOT_SIZE: usize>(
+        pool: &SlabPool<SLOTS, SLOT_SIZE>,
+        buf: BufId,
+    ) -> Result<(StreamId, u64), MasqueError> {
+        let mut view = pool.view_mut(buf)?;
+        let (qsid, ctx_id, header_len) = {
+            let mut r = BufReader::new(view.as_slice());
+            let qsid = r
+                .read_varint()
+                .map_err(|_| MasqueError::InvalidFormat)?
+                .into_inner();
+            let ctx_id = r
+                .read_varint()
+                .map_err(|_| MasqueError::InvalidFormat)?
+                .into_inner();
+            (qsid, ctx_id, r.position())
+        };
+        if ctx_id != CONTEXT_ID_RAW {
+            return Err(MasqueError::UnsupportedContextId(ctx_id));
+        }
+        let stream_raw = qsid.checked_mul(4).ok_or(MasqueError::InvalidFormat)?;
+        let stream_id = StreamId::from_varint(
+            VarInt::try_from_u64(stream_raw).map_err(|_| MasqueError::InvalidFormat)?,
+        );
+        view.advance(header_len)?;
+        Ok((stream_id, ctx_id))
+    }
+
+    /// Prepends the RFC 9297 HTTP/3 `quarter_stream_id` and MASQUE `Context ID = 0` varints
+    /// directly into `buf`'s reserved headroom (zero payload copies), returning the new active
+    /// datagram length in bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MasqueError::UnknownTunnel`] if `stream_id` is not an active tunnel,
+    /// [`MasqueError::InvalidFormat`] if `stream_id` is not a client bidirectional stream, or
+    /// [`MasqueError::Pool`] if `buf` lacks headroom.
+    pub fn frame_datagram_in_place<const SLOTS: usize, const SLOT_SIZE: usize>(
+        &self,
+        pool: &SlabPool<SLOTS, SLOT_SIZE>,
+        stream_id: StreamId,
+        buf: BufId,
+    ) -> Result<u16, MasqueError> {
+        self.frame_datagram_in_place_with_prefix_len(pool, stream_id, buf)
+            .map(|(total_len, _)| total_len)
+    }
+
+    fn frame_datagram_in_place_with_prefix_len<const SLOTS: usize, const SLOT_SIZE: usize>(
+        &self,
+        pool: &SlabPool<SLOTS, SLOT_SIZE>,
+        stream_id: StreamId,
+        buf: BufId,
+    ) -> Result<(u16, usize), MasqueError> {
+        if !self.tunnels.contains_key(&stream_id) {
+            return Err(MasqueError::UnknownTunnel);
+        }
+        if stream_id.initiator() != Role::Client
+            || stream_id.direction() != StreamDirection::Bidirectional
+        {
+            return Err(MasqueError::InvalidFormat);
+        }
+        let mut prefix = [0u8; 16];
+        let prefix_len = {
+            let mut w = BufWriter::new(&mut prefix);
+            w.write_varint(
+                VarInt::try_from_u64(stream_id.as_u64() / 4)
+                    .map_err(|_| MasqueError::InvalidFormat)?,
+            )
+            .map_err(|_| MasqueError::InvalidFormat)?;
+            w.write_varint(
+                VarInt::try_from_u64(CONTEXT_ID_RAW).map_err(|_| MasqueError::InvalidFormat)?,
+            )
+            .map_err(|_| MasqueError::InvalidFormat)?;
+            w.written()
+        };
+        let mut view = pool.view_mut(buf)?;
+        view.prepend(&prefix[..prefix_len])?;
+        let total_len = u16::try_from(view.len()).map_err(|_| MasqueError::InvalidFormat)?;
+        Ok((total_len, prefix_len))
+    }
+
+    /// Forwards one zero-copy RFC 9221 `DATAGRAM` from `inbound_conn` (validated against
+    /// `inbound_endpoint`'s registered tunnels) to `outbound_conn` (framed using `self`'s
+    /// `outbound_stream_id`) using the **same [`BufId`]** with zero heap allocations and zero
+    /// payload copies.
+    ///
+    /// Pops a [`PooledDatagram`](quic_core::PooledDatagram) from `inbound_conn`, strips inbound
+    /// HTTP/3 + MASQUE headers in place via `advance()`, validates that the inbound stream is a
+    /// registered tunnel on `inbound_endpoint`, prepends outbound headers for `outbound_stream_id`
+    /// in place via `prepend()`, and enqueues the same `BufId` on `outbound_conn`. On error, `buf`
+    /// is released back to `pool` automatically so slab slots never leak.
+    ///
+    /// Returns `Ok(Some((inbound_stream_id, buf)))` when a datagram was forwarded, or `Ok(None)`
+    /// if no zero-copy datagram was pending on `inbound_conn`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MasqueError`] on malformed framing, unknown tunnel, or outbound queue backpressure.
+    pub fn forward_datagram_zero_copy<
+        const MAX_PATHS: usize,
+        const MAX_INFLIGHT: usize,
+        const SLOTS: usize,
+        const SLOT_SIZE: usize,
+    >(
+        &mut self,
+        inbound_endpoint: &Self,
+        inbound_conn: &mut Connection<MAX_PATHS, MAX_INFLIGHT>,
+        outbound_conn: &mut Connection<MAX_PATHS, MAX_INFLIGHT>,
+        pool: &SlabPool<SLOTS, SLOT_SIZE>,
+        outbound_stream_id: StreamId,
+    ) -> Result<Option<(StreamId, BufId)>, MasqueError> {
+        let Some(dg) = inbound_conn.recv_datagram_buf() else {
+            return Ok(None);
+        };
+        let res = (|| -> Result<StreamId, MasqueError> {
+            let (in_stream_id, _) = Self::strip_datagram_in_place(pool, dg.buf)?;
+            if !inbound_endpoint.tunnels.contains_key(&in_stream_id) {
+                return Err(MasqueError::UnknownTunnel);
+            }
+            let new_len = self.frame_datagram_in_place(pool, outbound_stream_id, dg.buf)?;
+            outbound_conn.send_datagram_buf(None, dg.buf, new_len)?;
+            Ok(in_stream_id)
+        })();
+        match res {
+            Ok(in_stream_id) => Ok(Some((in_stream_id, dg.buf))),
+            Err(e) => {
+                let _ = pool.release(dg.buf);
+                Err(e)
+            }
+        }
     }
 
     /// Sends a UDP payload or raw IP packet via the RFC 9297 `DATAGRAM` (`0x00`) capsule

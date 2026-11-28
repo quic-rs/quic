@@ -19,6 +19,7 @@ mod endpoint;
 
 use core::fmt;
 
+use quic_buf::PoolError;
 use quic_core::CoreError;
 use quic_h3::H3Error;
 
@@ -38,6 +39,8 @@ pub enum MasqueError {
     H3(H3Error),
     /// Underlying QUIC transport error.
     Transport(CoreError),
+    /// Underlying `SlabPool` buffer error during zero-copy datagram forwarding.
+    Pool(PoolError),
     /// Referenced tunnel stream ID is unknown.
     UnknownTunnel,
     /// Malformed CONNECT-UDP URI template or IP/prefix capsule.
@@ -58,11 +61,18 @@ impl From<CoreError> for MasqueError {
     }
 }
 
+impl From<PoolError> for MasqueError {
+    fn from(value: PoolError) -> Self {
+        Self::Pool(value)
+    }
+}
+
 impl fmt::Display for MasqueError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::H3(e) => write!(f, "http/3 error: {e}"),
             Self::Transport(e) => write!(f, "quic error: {e}"),
+            Self::Pool(e) => write!(f, "slab pool error: {e}"),
             Self::UnknownTunnel => f.write_str("unknown masque tunnel stream"),
             Self::InvalidFormat => f.write_str("invalid masque uri or capsule format"),
             Self::UnsupportedContextId(id) => write!(f, "unsupported masque context id {id}"),

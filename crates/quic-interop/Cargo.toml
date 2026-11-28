@@ -8,6 +8,10 @@ repository.workspace = true
 publish = false
 description = "External third-party QUIC and HTTP/3 localhost wire interoperability test suite (quinn-proto + curl/ngtcp2/nghttp3)"
 
+[features]
+default = []
+hw-crypto = ["quic-crypto/hw-crypto", "quic-tls-rustls/hw-crypto"]
+
 [dependencies]
 
 [dev-dependencies]

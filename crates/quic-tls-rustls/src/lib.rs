@@ -10,6 +10,10 @@ mod session;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_certs;
 
+#[cfg(feature = "hw-crypto")]
+pub use provider::{
+    hardware_accelerated_quic_provider, hardware_accelerated_quic_provider_for_suite,
+};
 pub use provider::{pure_rust_quic_provider, pure_rust_quic_provider_for_suite};
 pub use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 pub use rustls::{ClientConfig, RootCertStore, ServerConfig};

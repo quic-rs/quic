@@ -11,24 +11,34 @@
 //! 3. Pure-Rust evaluators ([`eval_cbpf`], [`eval_sk_reuseport_ebpf`]) for deterministic unit
 //!    verification without kernel privileges.
 
+mod aes128_bpf;
 mod cbpf;
+mod eval;
 #[cfg(target_os = "linux")]
 mod linux;
+mod quic_lb_crypto;
 mod sk_reuseport;
 
 use std::io;
 use std::net::UdpSocket;
 
+pub use aes128_bpf::{AES128_TABLE_MAP_VALUE_SIZE, build_aes128_ebpf_map_value};
 pub use cbpf::{build_quic_lb_reuseport_cbpf, build_verified_quic_lb_cbpf, eval_cbpf};
+pub use eval::{
+    eval_sk_reuseport_ebpf, eval_sk_reuseport_ebpf_raw, eval_sk_reuseport_ebpf_with_options,
+    verify_ebpf_program,
+};
 #[cfg(target_os = "linux")]
 pub use linux::{
-    QuicLbReuseportEbpf, ReuseportSockArray, attach_quic_lb_reuseport_ebpf,
+    BpfArrayMap, QuicLbReuseportEbpf, ReuseportSockArray,
+    attach_encrypted_quic_lb_reuseport_ebpf_group, attach_quic_lb_reuseport_ebpf,
     attach_quic_lb_reuseport_ebpf_group, try_load_sk_reuseport_ebpf,
 };
+pub use quic_lb_crypto::{QuicLbCryptoMode, build_encrypted_quic_lb_ebpf_program};
 pub use sk_reuseport::{
-    EbpfEvalResult, EbpfVerifyError, HELPER_SK_SELECT_REUSEPORT, SK_PASS,
-    build_sk_reuseport_ebpf_program, build_sk_reuseport_ebpf_template, eval_sk_reuseport_ebpf,
-    eval_sk_reuseport_ebpf_raw, verify_ebpf_program,
+    EbpfEvalResult, EbpfVerifyError, HELPER_MAP_LOOKUP_ELEM, HELPER_SK_SELECT_REUSEPORT,
+    HELPER_SKB_LOAD_BYTES, SK_PASS, build_sk_reuseport_ebpf_program,
+    build_sk_reuseport_ebpf_template,
 };
 
 /// Classic BPF instruction (`struct sock_filter` layout, stable Linux UAPI).
@@ -362,5 +372,198 @@ mod tests {
             err.to_string().contains("R7 !read_ok"),
             "verifier error must include kernel verifier diagnostic log, got: {err}"
         );
+    }
+
+    #[test]
+    fn sk_reuseport_ebpf_nonlinear_skb_slow_path_and_encrypted_quic_lb() {
+        use quic_lb::{CidGenerator, ConfigId, LbAlgorithm, LbConfig, LengthMode, ServerId};
+
+        let make_raw = |quic: &[u8]| -> Vec<u8> {
+            let mut raw = vec![0x11, 0x22, 0x33, 0x44, 0x00, 0x40, 0xaa, 0xbb];
+            raw.extend_from_slice(quic);
+            raw
+        };
+
+        // 1. Plaintext eBPF with simulated non-linear skb (`linear_len = 8` -> only UDP hdr linear,
+        //    forcing `bpf_skb_load_bytes` for both first byte and CID bytes!).
+        let pt_prog = build_sk_reuseport_ebpf_program(4, 2, Some(77));
+        let short_pt = make_raw(&[0x40, 0x20, 0x01, 0x03, 0xaa, 0xbb]); // sid = 0x0103 = 259 % 4 = 3
+        let long_pt = make_raw(&[0xc0, 0, 0, 0, 1, 7, 0x20, 0x01, 0x02, 1, 2, 3, 4]); // sid = 258 % 4 = 2
+        for linear_len in [8usize, 9, 11, short_pt.len()] {
+            let res = eval_sk_reuseport_ebpf_with_options(&pt_prog, &short_pt, linear_len, &[])
+                .expect("eval plaintext short non-linear");
+            assert_eq!(res.return_value, u64::from(SK_PASS));
+            assert_eq!(res.selected_core, Some(3), "linear_len={linear_len}");
+        }
+        for linear_len in [8usize, 9, 14, long_pt.len()] {
+            let res = eval_sk_reuseport_ebpf_with_options(&pt_prog, &long_pt, linear_len, &[])
+                .expect("eval plaintext long non-linear");
+            assert_eq!(res.return_value, u64::from(SK_PASS));
+            assert_eq!(res.selected_core, Some(2), "linear_len={linear_len}");
+        }
+
+        // 2. Encrypted 4-pass Feistel (`StreamCipher`) with both even (8B) and odd (7B) payloads,
+        //    plus 16-byte `BlockCipher`, tested both linearly and through `bpf_skb_load_bytes`.
+        let key = [
+            0x0f, 0x1e, 0x2d, 0x3c, 0x4b, 0x5a, 0x69, 0x78, 0x87, 0x96, 0xa5, 0xb4, 0xc3, 0xd2,
+            0xe1, 0xf0,
+        ];
+        let cases: &[(&str, u8, usize, usize, QuicLbCryptoMode)] = &[
+            (
+                "feistel-even-8B-sid4",
+                2,
+                4,
+                4,
+                QuicLbCryptoMode::FourPassFeistel { cid_payload_len: 8 },
+            ),
+            (
+                "feistel-odd-7B-sid2",
+                3,
+                2,
+                5,
+                QuicLbCryptoMode::FourPassFeistel { cid_payload_len: 7 },
+            ),
+            (
+                "feistel-odd-5B-sid1",
+                1,
+                1,
+                4,
+                QuicLbCryptoMode::FourPassFeistel { cid_payload_len: 5 },
+            ),
+            (
+                "feistel-min-2B-sid1",
+                0,
+                1,
+                1,
+                QuicLbCryptoMode::FourPassFeistel { cid_payload_len: 2 },
+            ),
+            (
+                "feistel-max-19B-sid4",
+                5,
+                4,
+                15,
+                QuicLbCryptoMode::FourPassFeistel {
+                    cid_payload_len: 19,
+                },
+            ),
+            (
+                "block-cipher-16B-sid4",
+                4,
+                4,
+                12,
+                QuicLbCryptoMode::BlockCipher,
+            ),
+        ];
+
+        const AES_MAP_FD: i32 = 55;
+        const SOCK_MAP_FD: i32 = 66;
+        for &(name, cfg_id, sid_len, nonce_len, mode) in cases {
+            let table = build_aes128_ebpf_map_value(&key, mode.uses_decrypt_table());
+            let prog = build_encrypted_quic_lb_ebpf_program(
+                4,
+                cfg_id,
+                sid_len,
+                mode,
+                AES_MAP_FD,
+                Some(SOCK_MAP_FD),
+            );
+            verify_ebpf_program(&prog).expect("encrypted program passes static verification");
+
+            let core_range = if cfg!(miri) { 2u32..3 } else { 0u32..4 };
+            for core in core_range {
+                let algo = match mode {
+                    QuicLbCryptoMode::FourPassFeistel { .. } => LbAlgorithm::StreamCipher { key },
+                    QuicLbCryptoMode::BlockCipher => LbAlgorithm::BlockCipher { key },
+                };
+                let lb_cfg = LbConfig::try_new(
+                    ConfigId::try_new(cfg_id).expect("cfg_id"),
+                    sid_len,
+                    nonce_len,
+                    LengthMode::SelfDescribing,
+                    algo,
+                )
+                .expect("lb_cfg");
+                let sid_val = 0x1000_0000u32 + core;
+                let sid_be = sid_val.to_be_bytes();
+                let sid = ServerId::try_from_slice(&sid_be[4 - sid_len..]).expect("sid");
+                let cid_gen = CidGenerator::try_new(lb_cfg, sid).expect("cid gen");
+                let mut nonce = [0u8; 16];
+                for (i, b) in nonce.iter_mut().take(nonce_len).enumerate() {
+                    *b = (0x30 + core as u8).wrapping_add(i as u8);
+                }
+                let cid = cid_gen
+                    .generate(&nonce[..nonce_len], 0x15)
+                    .expect("generate cid");
+
+                let mut short_q = vec![0x43];
+                short_q.extend_from_slice(cid.as_slice());
+                short_q.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+                let raw_short = make_raw(&short_q);
+
+                let mut long_q = vec![0xc0, 0x00, 0x00, 0x00, 0x01, cid.as_slice().len() as u8];
+                long_q.extend_from_slice(cid.as_slice());
+                long_q.extend_from_slice(&[0x00, 0xaa, 0xbb]);
+                let raw_long = make_raw(&long_q);
+
+                for (pkt_kind, raw, linear) in [
+                    ("short-linear", &raw_short, raw_short.len()),
+                    ("short-nonlinear", &raw_short, 8),
+                    ("long-linear", &raw_long, raw_long.len()),
+                    ("long-nonlinear", &raw_long, 8),
+                ] {
+                    let res = eval_sk_reuseport_ebpf_with_options(
+                        &prog,
+                        raw,
+                        linear,
+                        &[(AES_MAP_FD, table.as_slice())],
+                    )
+                    .expect("eval encrypted ebpf");
+                    assert_eq!(res.return_value, u64::from(SK_PASS));
+                    assert_eq!(
+                        res.selected_core,
+                        Some(core),
+                        "case={name} {pkt_kind} expected core {core}"
+                    );
+                }
+            }
+
+            // Wrong config_id (unroutable 7) must fall back to core 0 cleanly.
+            let mut unroutable = vec![0x40, 0xe0];
+            unroutable.extend_from_slice(&[0x55; 19]);
+            let res = eval_sk_reuseport_ebpf_with_options(
+                &prog,
+                &make_raw(&unroutable),
+                8,
+                &[(AES_MAP_FD, table.as_slice())],
+            )
+            .expect("eval unroutable");
+            assert_eq!(
+                res.selected_core,
+                Some(0),
+                "case={name} unroutable fallback"
+            );
+
+            // Long Header with mismatched `dcid_len != cid_len` (e.g. client random Initial DCID
+            // colliding on top 3 bits of `config_id`) must fall back to core 0 cleanly.
+            let wrong_len = ((1 + mode.cid_payload_len()) as u8).wrapping_add(1).min(20);
+            if usize::from(wrong_len) != 1 + mode.cid_payload_len() {
+                let mut mismatch_long = vec![0xc0, 0, 0, 0, 1, wrong_len, cfg_id << 5];
+                mismatch_long.extend_from_slice(&[0x77; 20]);
+                for linear in [8usize, mismatch_long.len() + 8] {
+                    let res = eval_sk_reuseport_ebpf_with_options(
+                        &prog,
+                        &make_raw(&mismatch_long),
+                        linear,
+                        &[(AES_MAP_FD, table.as_slice())],
+                    )
+                    .expect("eval mismatched dcid_len");
+                    assert_eq!(
+                        res.selected_core,
+                        Some(0),
+                        "case={name} linear={linear} mismatched dcid_len must fall back to core 0"
+                    );
+                }
+            }
+        }
     }
 }

@@ -33,18 +33,50 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
         pool: &SlabPool<SLOTS, SLOT_SIZE>,
         rx: RxDatagram,
     ) -> Result<(), CoreError> {
-        let result = self.process_rx_datagram_inner(pool, rx);
+        let result = self.process_rx_datagram_inner(pool, rx, false);
         let _ = pool.release(rx.buf);
-        result
+        result.map(|_| ())
+    }
+
+    /// Processes a received datagram in place inside `pool` with zero-copy RFC 9221 `DATAGRAM`
+    /// ownership transfer.
+    ///
+    /// When the packet is a single 1-RTT packet containing an RFC 9221 `DATAGRAM` frame and
+    /// [`Self::recv_datagram_buf`] has queue capacity, the slot's active view is adjusted in place
+    /// to the exact datagram payload (preserving QUIC header headroom for zero-copy MASQUE/proxy
+    /// re-framing) and ownership of `rx.buf` is transferred to the caller via
+    /// [`Self::recv_datagram_buf`]. For all other packets (or on error), `rx.buf` is always
+    /// released back to `pool` so slab slots never leak.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] on invalid handle, decryption failure, or protocol violation.
+    pub fn on_rx_datagram_zero_copy<const SLOTS: usize, const SLOT_SIZE: usize>(
+        &mut self,
+        pool: &SlabPool<SLOTS, SLOT_SIZE>,
+        rx: RxDatagram,
+    ) -> Result<(), CoreError> {
+        match self.process_rx_datagram_inner(pool, rx, true) {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                let _ = pool.release(rx.buf);
+                Ok(())
+            }
+            Err(e) => {
+                let _ = pool.release(rx.buf);
+                Err(e)
+            }
+        }
     }
 
     fn process_rx_datagram_inner<const SLOTS: usize, const SLOT_SIZE: usize>(
         &mut self,
         pool: &SlabPool<SLOTS, SLOT_SIZE>,
         rx: RxDatagram,
-    ) -> Result<(), CoreError> {
+        zero_copy_dgram: bool,
+    ) -> Result<bool, CoreError> {
         if self.state.is_closed() {
-            return Ok(());
+            return Ok(false);
         }
 
         let path_id = PathId(rx.path_id);
@@ -70,11 +102,12 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                     self.push_discrete_event(ConnectionEvent::VersionNegotiated(selected))?;
                 }
             }
-            return Ok(());
+            return Ok(false);
         }
 
         let mut offset = 0usize;
         let mut processed_any = false;
+        let mut claimed_dgram: Option<(usize, usize)> = None;
 
         while offset < datagram_len {
             let packet_buf = &mut datagram[offset..];
@@ -130,7 +163,7 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                             self.push_discrete_event(ConnectionEvent::RetryReceived)?;
                         }
                     }
-                    return Ok(());
+                    return Ok(false);
                 }
             };
 
@@ -182,7 +215,7 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                 Ok(o) => o,
                 Err(e) => {
                     if is_short && self.handle_possible_stateless_reset(packet_buf, rx.rx_time) {
-                        return Ok(());
+                        return Ok(false);
                     }
                     if processed_any {
                         // RFC 9000 §12.2: ignore undecryptable trailing coalesced packets
@@ -279,6 +312,23 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
                     if frame.is_ack_eliciting() {
                         ack_eliciting = true;
                     }
+                    if zero_copy_dgram
+                        && is_short
+                        && offset == 0
+                        && claimed_dgram.is_none()
+                        && let Frame::Datagram { data } = frame
+                    {
+                        let max_allowed = self.config.effective_max_datagram_payload();
+                        if data.len() > max_allowed {
+                            return Err(CoreError::BufferTooShort);
+                        }
+                        if self.rx_datagram_bufs.remaining_capacity() > 0 {
+                            let end_in_view = opened.payload_start + r.position();
+                            let start_in_view = end_in_view.saturating_sub(data.len());
+                            claimed_dgram = Some((start_in_view, data.len()));
+                            continue;
+                        }
+                    }
                     self.handle_frame(space, path_id, rx.rx_time, frame)?;
                 }
 
@@ -319,7 +369,20 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
             offset = offset.saturating_add(opened.packet_len);
         }
 
-        Ok(())
+        if let Some((start_in_view, data_len)) = claimed_dgram {
+            view.advance(start_in_view)?;
+            view.truncate(data_len);
+            self.rx_datagram_bufs
+                .push(crate::connection::PooledDatagram {
+                    buf: rx.buf,
+                    len: data_len as u16,
+                    path_id,
+                })?;
+            self.pending_datagram_readable = true;
+            return Ok(true);
+        }
+
+        Ok(false)
     }
 
     /// Opens a 1-RTT Short Header packet with single-pass header protection removal,

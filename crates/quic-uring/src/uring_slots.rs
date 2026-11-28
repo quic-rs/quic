@@ -3,7 +3,34 @@
 use std::cell::UnsafeCell;
 use std::ptr::{self, NonNull};
 
+use quic_buf::BufId;
+
+use crate::pbuf_ring::OP_RECV_MULTI;
+use crate::send_zc::OP_SEND_ZC;
 use crate::udp_opts::AlignedCmsg;
+
+pub(crate) const OP_RECV: u64 = 1;
+pub(crate) const OP_SEND: u64 = 2;
+pub(crate) const OP_CANCEL: u64 = 3;
+pub(crate) const OP_WAKEUP: u64 = 4;
+
+const _: () = {
+    assert!(OP_RECV_MULTI != OP_RECV && OP_RECV_MULTI != OP_SEND && OP_RECV_MULTI != OP_CANCEL);
+    assert!(OP_RECV_MULTI != OP_WAKEUP && OP_SEND_ZC != OP_RECV_MULTI);
+    assert!(OP_SEND_ZC != OP_RECV && OP_SEND_ZC != OP_SEND && OP_SEND_ZC != OP_CANCEL);
+    assert!(OP_SEND_ZC != OP_WAKEUP);
+};
+
+pub(crate) const fn encode_user_data(op: u64, buf: BufId) -> u64 {
+    (op << 48) | ((buf.generation() as u64) << 16) | (buf.slot_index() as u64)
+}
+
+pub(crate) const fn decode_user_data(raw: u64) -> (u64, u16, u16) {
+    let op = raw >> 48;
+    let generation = ((raw >> 16) & 0xffff) as u16;
+    let slot = (raw & 0xffff) as u16;
+    (op, slot, generation)
+}
 
 /// Per-slot stable kernel I/O control block so `msghdr`, `iovec`, `sockaddr_storage`, and `cmsg`
 /// pointers remain pinned and unaliased while an `IORING_OP_SENDMSG` / `IORING_OP_RECVMSG` SQE

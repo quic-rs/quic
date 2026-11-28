@@ -11,30 +11,17 @@ use io_uring::{IoUring, opcode, types};
 use quic_buf::{BufId, EcnCodepoint, PacingTime, SlabPool, TxDatagram};
 
 use crate::pbuf_ring::{MIN_PBUF_SLOT_SIZE, OP_RECV_MULTI, PBUF_BGID, PbufRxState};
+use crate::send_zc::{OP_SEND_ZC, SENDMSG_ZC_MIN_BYTES, SendZcState, wait_for_drop_cqe};
 use crate::udp_opts::{
     bind_udp_socket, decode_rx_cmsgs, encode_tx_cmsgs, raw_to_socket_addr, socket_addr_to_raw,
 };
-use crate::uring_slots::PinnedSlotStates;
+use crate::uring_slots::{
+    OP_CANCEL, OP_RECV, OP_SEND, OP_WAKEUP, PinnedSlotStates, decode_user_data, encode_user_data,
+};
 use crate::{
     IoBackendKind, IoCompletion, IoConfig, IoError, IoWaker, SocketCapabilities, monotonic_now_ns,
     split_gro_payload,
 };
-
-const OP_RECV: u64 = 1;
-const OP_SEND: u64 = 2;
-const OP_CANCEL: u64 = 3;
-const OP_WAKEUP: u64 = 4;
-
-const fn encode_user_data(op: u64, buf: BufId) -> u64 {
-    (op << 48) | ((buf.generation() as u64) << 16) | (buf.slot_index() as u64)
-}
-
-const fn decode_user_data(raw: u64) -> (u64, u16, u16) {
-    let op = raw >> 48;
-    let generation = ((raw >> 16) & 0xffff) as u16;
-    let slot = (raw & 0xffff) as u16;
-    (op, slot, generation)
-}
 
 /// Native Linux `io_uring` zero-copy completion driver owning a pinned [`SlabPool`] registered
 /// directly with `IORING_REGISTER_BUFFERS`.
@@ -57,6 +44,7 @@ pub struct UringDriver<const SLOTS: usize, const SLOT_SIZE: usize> {
     wakeup_poll_armed: bool,
     woken: bool,
     pbuf_rx: Option<PbufRxState>,
+    send_zc: SendZcState,
 }
 
 impl<const SLOTS: usize, const SLOT_SIZE: usize> std::fmt::Debug for UringDriver<SLOTS, SLOT_SIZE> {
@@ -116,6 +104,8 @@ impl<const SLOTS: usize, const SLOT_SIZE: usize> UringDriver<SLOTS, SLOT_SIZE> {
         let mut probe = io_uring::Probe::new();
         if ring.submitter().register_probe(&mut probe).is_ok() {
             caps.recvmsg_multishot = probe.is_supported(opcode::RecvMsgMulti::CODE);
+            caps.sendmsg_zc =
+                config.enable_sendmsg_zc && probe.is_supported(opcode::SendMsgZc::CODE);
         }
         let pbuf_rx = if caps.recvmsg_multishot && SLOT_SIZE >= MIN_PBUF_SLOT_SIZE {
             let state = PbufRxState::try_register(&ring, SLOTS);
@@ -147,6 +137,7 @@ impl<const SLOTS: usize, const SLOT_SIZE: usize> UringDriver<SLOTS, SLOT_SIZE> {
             wakeup_poll_armed: false,
             woken: false,
             pbuf_rx,
+            send_zc: SendZcState::new(SLOTS),
         };
         driver.replenish_rx()?;
         let _ = driver.ring.submit()?;
@@ -169,6 +160,12 @@ impl<const SLOTS: usize, const SLOT_SIZE: usize> UringDriver<SLOTS, SLOT_SIZE> {
     #[must_use]
     pub const fn capabilities(&self) -> SocketCapabilities {
         self.caps
+    }
+
+    /// Returns total `IORING_CQE_F_NOTIF` zero-copy TX buffer release notifications received.
+    #[must_use]
+    pub const fn sendmsg_zc_notifs(&self) -> u64 {
+        self.send_zc.notifs_received()
     }
 
     /// Returns a shared reference to the pinned [`SlabPool`] for direct `quic-core` packet
@@ -283,9 +280,15 @@ impl<const SLOTS: usize, const SLOT_SIZE: usize> UringDriver<SLOTS, SLOT_SIZE> {
             &raw const (*st_ptr).msghdr
         };
 
-        let sqe = opcode::SendMsg::new(types::Fd(self.socket.as_raw_fd()), msghdr_ptr)
-            .build()
-            .user_data(encode_user_data(OP_SEND, buf));
+        let sqe = if self.caps.sendmsg_zc && send_len >= SENDMSG_ZC_MIN_BYTES {
+            opcode::SendMsgZc::new(types::Fd(self.socket.as_raw_fd()), msghdr_ptr)
+                .build()
+                .user_data(encode_user_data(OP_SEND_ZC, buf))
+        } else {
+            opcode::SendMsg::new(types::Fd(self.socket.as_raw_fd()), msghdr_ptr)
+                .build()
+                .user_data(encode_user_data(OP_SEND, buf))
+        };
 
         // SAFETY: `st_ptr` and `self.pool` slot `slot_idx` are heap-pinned behind `NonNull` and
         // pinned in `SlabPool` until the matching CQE is harvested.
@@ -458,6 +461,22 @@ impl<const SLOTS: usize, const SLOT_SIZE: usize> UringDriver<SLOTS, SLOT_SIZE> {
                         out,
                     );
                 }
+                continue;
+            }
+            if op == OP_SEND_ZC {
+                // SAFETY: `self.pool` stays valid and unmoved for the lifetime of `self`.
+                let pool_ref = unsafe { self.pool.as_ref() };
+                count += self.send_zc.on_cqe(
+                    pool_ref,
+                    &mut self.in_flight,
+                    &mut self.tx_in_flight,
+                    &mut self.caps.sendmsg_zc,
+                    usize::from(slot_idx),
+                    expected_gen,
+                    res,
+                    flags,
+                    out,
+                );
                 continue;
             }
             if op != OP_SEND && op != OP_RECV {
@@ -635,47 +654,52 @@ impl<const SLOTS: usize, const SLOT_SIZE: usize> Drop for UringDriver<SLOTS, SLO
             let mut spins = 0usize;
             while self.pending_kernel_sqes() > 0 && spins < 64 {
                 spins += 1;
-                if self.ring.submit_and_wait(1).is_err() {
+                if !wait_for_drop_cqe(&mut self.ring, self.send_zc.pending_notifs(), spins) {
                     break;
                 }
                 // SAFETY: `self.pool` remains valid for the entire lifetime of `self`.
                 let pool_ref = unsafe { self.pool.as_ref() };
-                let mut cqes = Vec::new();
-                {
+                let cqes: Vec<(u64, u32)> = {
                     let mut cq = self.ring.completion();
-                    for cqe in &mut cq {
-                        cqes.push((cqe.user_data(), cqe.flags()));
-                    }
-                }
+                    cq.by_ref().map(|c| (c.user_data(), c.flags())).collect()
+                };
                 for (user_data, flags) in cqes {
                     let (op, slot_idx, expected_gen) = decode_user_data(user_data);
-                    if op == OP_WAKEUP {
-                        self.wakeup_poll_armed = false;
-                        continue;
-                    }
-                    if op == OP_RECV_MULTI {
-                        if let Some(pbuf) = self.pbuf_rx.as_mut() {
-                            pbuf.on_drop_cqe(
-                                pool_ref,
-                                &mut self.in_flight,
-                                &mut self.rx_in_flight,
-                                flags,
-                            );
+                    match op {
+                        OP_WAKEUP => self.wakeup_poll_armed = false,
+                        OP_RECV_MULTI => {
+                            if let Some(pbuf) = self.pbuf_rx.as_mut() {
+                                pbuf.on_drop_cqe(
+                                    pool_ref,
+                                    &mut self.in_flight,
+                                    &mut self.rx_in_flight,
+                                    flags,
+                                );
+                            }
                         }
-                        continue;
-                    }
-                    if (op == OP_SEND || op == OP_RECV)
-                        && let Some(slot) = self.in_flight.get_mut(usize::from(slot_idx))
-                        && let Some(buf) = *slot
-                        && buf.generation() == expected_gen
-                    {
-                        *slot = None;
-                        let _ = pool_ref.unpin_in_flight(buf);
-                        if op == OP_SEND {
-                            self.tx_in_flight = self.tx_in_flight.saturating_sub(1);
-                        } else {
-                            self.rx_in_flight = self.rx_in_flight.saturating_sub(1);
+                        OP_SEND_ZC => self.send_zc.on_drop_cqe(
+                            pool_ref,
+                            &mut self.in_flight,
+                            &mut self.tx_in_flight,
+                            usize::from(slot_idx),
+                            expected_gen,
+                            flags,
+                        ),
+                        OP_SEND | OP_RECV => {
+                            if let Some(slot) = self.in_flight.get_mut(usize::from(slot_idx))
+                                && let Some(buf) = *slot
+                                && buf.generation() == expected_gen
+                            {
+                                *slot = None;
+                                let _ = pool_ref.unpin_in_flight(buf);
+                                if op == OP_SEND {
+                                    self.tx_in_flight = self.tx_in_flight.saturating_sub(1);
+                                } else {
+                                    self.rx_in_flight = self.rx_in_flight.saturating_sub(1);
+                                }
+                            }
                         }
+                        _ => {}
                     }
                 }
             }

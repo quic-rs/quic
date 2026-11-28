@@ -19,7 +19,10 @@ use quic_core::{
     Connection as QrsConnection, ConnectionConfig, ConnectionId, ConnectionState, Role,
     StreamDirection, StreamId,
 };
-use quic_crypto::{CipherSuite, QuicVersion};
+use quic_crypto::{CipherSuite, PacketKey, QuicVersion};
+#[cfg(feature = "hw-crypto")]
+use quic_tls_rustls::hardware_accelerated_quic_provider_for_suite;
+#[cfg(not(feature = "hw-crypto"))]
 use quic_tls_rustls::pure_rust_quic_provider_for_suite;
 use quic_tls_rustls::test_certs::generate_ed25519_cert;
 use quic_tls_rustls::{ServerName, TlsSession};
@@ -119,9 +122,15 @@ type QrsPair = (
 );
 
 fn build_qrs_pair(c_cid: &[u8], s_cid: &[u8], now0: InstantNs) -> QrsPair {
-    let (c_tls_cfg, s_tls_cfg) = build_tls_pair(Arc::new(pure_rust_quic_provider_for_suite(
+    #[cfg(feature = "hw-crypto")]
+    let provider = Arc::new(hardware_accelerated_quic_provider_for_suite(
         CipherSuite::Aes128GcmSha256,
-    )));
+    ));
+    #[cfg(not(feature = "hw-crypto"))]
+    let provider = Arc::new(pure_rust_quic_provider_for_suite(
+        CipherSuite::Aes128GcmSha256,
+    ));
+    let (c_tls_cfg, s_tls_cfg) = build_tls_pair(provider);
     let c_cid = ConnectionId::try_from_slice(c_cid).expect("cid");
     let s_cid = ConnectionId::try_from_slice(s_cid).expect("cid");
     let c_cfg = ConnectionConfig::new(Role::Client, QuicVersion::V1, c_cid, s_cid)
@@ -254,7 +263,11 @@ fn bench_qrs_localhost(payload: &[u8]) -> BenchResult {
     assert_eq!(recv_buf.len(), payload.len());
     assert_eq!(fnv1a(&recv_buf), fnv1a(payload));
     BenchResult {
-        label: "quic-rs (localhost UDP, BBRv3, 256KiB win)",
+        label: if cfg!(feature = "hw-crypto") {
+            "quic-rs (localhost UDP, BBRv3, hw-crypto)"
+        } else {
+            "quic-rs (localhost UDP, BBRv3, pure-Rust)"
+        },
         bytes: payload.len(),
         elapsed_ms,
         sim_ms: elapsed_ms,
@@ -689,6 +702,32 @@ fn bench_quinn_lossy(
     }
 }
 
+fn bench_aead_key(label: &'static str, key: &PacketKey, rounds: usize) {
+    let mut buf = [0x5au8; 1400];
+    let aad = [0x43u8; 13];
+    let start = Instant::now();
+    let mut acc = 0u8;
+    for pn in 0..rounds as u64 {
+        let tag = key
+            .encrypt_in_place(pn, &aad, &mut buf)
+            .expect("aead encrypt");
+        key.open_in_place(pn, &aad, &mut buf, &tag)
+            .expect("aead open");
+        acc ^= buf[0] ^ tag[0];
+    }
+    std::hint::black_box(acc);
+    let elapsed_s = start.elapsed().as_secs_f64().max(1e-9);
+    // Counts both encrypt and decrypt passes (2 * 1400 bytes per round).
+    let mib_per_sec = ((rounds * buf.len() * 2) as f64 / (1024.0 * 1024.0)) / elapsed_s;
+    println!(
+        "  {:<50} | {:>7.1} ms | {:>7.1} MiB/s | hw={}",
+        label,
+        elapsed_s * 1000.0,
+        mib_per_sec,
+        key.is_hardware_accelerated()
+    );
+}
+
 fn main() {
     let bulk_payload = make_payload(8 * 1024 * 1024);
     println!("=== 1. Localhost Real-UDP Bulk Transfer (8 MiB, 256 KiB stream window) ===");
@@ -740,6 +779,28 @@ fn main() {
             res.sim_mbps(),
             res.packets_sent,
             res.packets_dropped
+        );
+    }
+
+    println!("\n=== 3. QUIC AEAD Packet Protection (1400B in-place enc+dec, 64K packets) ===");
+    let aes_pure = PacketKey::new_aes_128_gcm_pure_rust([0x11; 16], [0x22; 12]);
+    let aes_active = PacketKey::new_aes_128_gcm([0x11; 16], [0x22; 12]);
+    let chacha_pure = PacketKey::new_chacha20_poly1305_pure_rust([0x33; 32], [0x44; 12]);
+    let chacha_active = PacketKey::new_chacha20_poly1305([0x33; 32], [0x44; 12]);
+    bench_aead_key("AES-128-GCM (pure-Rust software)", &aes_pure, 65_536);
+    if aes_active.is_hardware_accelerated() {
+        bench_aead_key("AES-128-GCM (hw-crypto / graviola)", &aes_active, 65_536);
+    }
+    bench_aead_key(
+        "ChaCha20-Poly1305 (pure-Rust software)",
+        &chacha_pure,
+        65_536,
+    );
+    if chacha_active.is_hardware_accelerated() {
+        bench_aead_key(
+            "ChaCha20-Poly1305 (hw-crypto / graviola)",
+            &chacha_active,
+            65_536,
         );
     }
 }

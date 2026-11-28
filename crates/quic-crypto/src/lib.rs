@@ -22,7 +22,7 @@ mod hp;
 mod kdf;
 mod retry;
 
-pub use aead::{AEAD_TAG_LEN, PacketKey};
+pub use aead::{AEAD_TAG_LEN, PacketKey, is_hw_crypto_cpu_supported};
 pub use error::CryptoError;
 pub use hp::{HEADER_SAMPLE_LEN, HeaderProtectionKey, apply_hp, remove_hp};
 pub use kdf::{

@@ -140,6 +140,7 @@ fn kernel_so_txtime_fq_qdisc_enforces_edt_pacing_in_isolated_veth_netns() {
                 enable_txtime: false,
                 enable_gro: false,
                 enable_gso: false,
+                enable_sendmsg_zc: true,
                 prefer_io_uring: true,
             };
             match UringDriver::<32, 1500>::bind(cfg) {
@@ -233,6 +234,7 @@ fn kernel_so_txtime_fq_qdisc_enforces_edt_pacing_in_isolated_veth_netns() {
             enable_txtime: true,
             enable_gro: false,
             enable_gso: true,
+            enable_sendmsg_zc: true,
             prefer_io_uring: true,
         };
         let mut tx_drv = UringDriver::<32, 4096>::bind(tx4_cfg).expect("bind tx UringDriver");
@@ -412,6 +414,7 @@ fn kernel_so_txtime_fq_qdisc_enforces_edt_pacing_in_isolated_veth_netns() {
             enable_txtime: true,
             enable_gro: false,
             enable_gso: false,
+            enable_sendmsg_zc: true,
             prefer_io_uring: true,
         })
         .expect("bind tx6");

@@ -41,7 +41,7 @@ pub use cc::{BbrPhase, BbrV3, CongestionController, ProbeBwCycle};
 pub use cid::ConnectionId;
 pub use connection::{
     Connection, ConnectionConfig, ConnectionEvent, CryptoLevel, MAX_DATAGRAM_PAYLOAD,
-    MAX_INLINE_PAYLOAD, MAX_PEER_RESET_TOKENS, StreamDelivery, TlsMode,
+    MAX_INLINE_PAYLOAD, MAX_PEER_RESET_TOKENS, PooledDatagram, StreamDelivery, TlsMode,
 };
 pub use error::CoreError;
 pub use frame::{AckFrame, AckRange, EcnCounts, Frame};

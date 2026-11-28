@@ -235,6 +235,66 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
             .push(QueuedDatagram::from_slice(path_hint, data))
     }
 
+    /// Enqueues an owned [`SlabPool`](quic_buf::SlabPool) buffer for zero-copy RFC 9221 `DATAGRAM`
+    /// transmission.
+    ///
+    /// Ownership of `buf` transfers to the connection on `Ok(())`: when the buffer has enough
+    /// headroom (`>= 1 + remote_cid.len() + 4 + 1` bytes) and tailroom (`>= 16` bytes),
+    /// [`Self::poll_transmit`] seals the 1-RTT packet directly in place and returns a
+    /// [`TxDatagram`](quic_buf::TxDatagram) carrying the **same `BufId`** with zero payload copies.
+    /// On `Err(_)`, ownership of `buf` remains with the caller.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidStateTransition`] if closed, [`CoreError::BufferTooShort`] if
+    /// `len` exceeds `max_datagram_payload`, or [`CoreError::CapacityExceeded`] if the queue is full.
+    pub fn send_datagram_buf(
+        &mut self,
+        path_hint: Option<PathId>,
+        buf: quic_buf::BufId,
+        len: u16,
+    ) -> Result<(), CoreError> {
+        if self.state.is_closed() {
+            return Err(CoreError::InvalidStateTransition);
+        }
+        let max_len = self.config.effective_max_datagram_payload();
+        if usize::from(len) > max_len {
+            return Err(CoreError::BufferTooShort);
+        }
+        self.tx_datagram_bufs.push((path_hint, buf, len))
+    }
+
+    /// Pops the next zero-copy received RFC 9221 `DATAGRAM` buffer produced by
+    /// [`Self::on_rx_datagram_zero_copy`].
+    ///
+    /// Ownership of the returned [`PooledDatagram::buf`](crate::PooledDatagram::buf) transfers to
+    /// the caller, who must either forward it via [`Self::send_datagram_buf`] or release it back
+    /// to the `SlabPool`.
+    #[must_use]
+    pub fn recv_datagram_buf(&mut self) -> Option<crate::connection::PooledDatagram> {
+        let d = self.rx_datagram_bufs.pop()?;
+        if self.rx_datagram_bufs.is_empty() && self.rx_datagrams.is_empty() {
+            self.pending_datagram_readable = false;
+        }
+        Some(d)
+    }
+
+    /// Releases all queued zero-copy RX and TX datagram buffers back to `pool`.
+    ///
+    /// Call on connection teardown when using [`Self::on_rx_datagram_zero_copy`] or
+    /// [`Self::send_datagram_buf`] so no slab slots leak.
+    pub fn drain_datagram_bufs<const SLOTS: usize, const SLOT_SIZE: usize>(
+        &mut self,
+        pool: &quic_buf::SlabPool<SLOTS, SLOT_SIZE>,
+    ) {
+        while let Some(rx) = self.rx_datagram_bufs.pop() {
+            let _ = pool.release(rx.buf);
+        }
+        while let Some((_, buf, _)) = self.tx_datagram_bufs.pop() {
+            let _ = pool.release(buf);
+        }
+    }
+
     /// Pops the next received RFC 9221 `DATAGRAM` into `dst`, returning `Some((path_id, len))`.
     ///
     /// Used primarily in [`StreamDelivery::PullBuffer`](super::StreamDelivery::PullBuffer) mode
@@ -244,7 +304,7 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
         let src = d.as_slice();
         let copy_len = src.len().min(dst.len());
         dst[..copy_len].copy_from_slice(&src[..copy_len]);
-        if self.rx_datagrams.is_empty() {
+        if self.rx_datagrams.is_empty() && self.rx_datagram_bufs.is_empty() {
             self.pending_datagram_readable = false;
         }
         Some((d.path_id, copy_len))

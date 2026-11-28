@@ -422,3 +422,143 @@ fn kernel_ebpf_sk_reuseport_handles_non_pow2_ipv6_and_live_slot_replacement() {
     }
     assert_eq!(counts6, [2, 2, 2]);
 }
+
+#[test]
+fn kernel_ebpf_encrypted_quic_lb_feistel_and_block_cipher_steering() {
+    use quic_lb::{CidGenerator, ConfigId, LbAlgorithm, LbConfig, LengthMode, ServerId};
+    use quic_uring::ebpf::{QuicLbCryptoMode, attach_encrypted_quic_lb_reuseport_ebpf_group};
+
+    const NUM_CORES: usize = 4;
+    let privileged = has_cap_bpf();
+
+    let key1 = [
+        0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe,
+        0x0f,
+    ];
+    let key2 = [
+        0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd,
+        0xef,
+    ];
+
+    let scenarios: &[(&str, u8, usize, usize, QuicLbCryptoMode)] = &[
+        (
+            "feistel-even-8B-sid4",
+            1,
+            4,
+            4,
+            QuicLbCryptoMode::FourPassFeistel { cid_payload_len: 8 },
+        ),
+        (
+            "feistel-odd-7B-sid2",
+            2,
+            2,
+            5,
+            QuicLbCryptoMode::FourPassFeistel { cid_payload_len: 7 },
+        ),
+        (
+            "block-cipher-16B-sid4",
+            3,
+            4,
+            12,
+            QuicLbCryptoMode::BlockCipher,
+        ),
+    ];
+
+    for &(name, cfg_id, sid_len, nonce_len, mode) in scenarios {
+        let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let (addr, mut workers) = bind_worker_group::<32, 1500>(loopback, NUM_CORES, sid_len);
+        let refs: Vec<&UdpSocket> = workers.iter().map(CoreWorker::socket).collect();
+
+        let handle = match attach_encrypted_quic_lb_reuseport_ebpf_group(
+            &refs, cfg_id, sid_len, mode, &key1,
+        ) {
+            Ok(h) => h,
+            Err(err) => {
+                assert_unprivileged_bpf_err(&err, privileged, name);
+                return;
+            }
+        };
+
+        let sender = UdpSocket::bind(loopback).expect("sender");
+
+        let mut send_and_verify = |active_key: &[u8; 16], phase: &str| {
+            for core in 0..NUM_CORES {
+                let algo = match mode {
+                    QuicLbCryptoMode::FourPassFeistel { .. } => {
+                        LbAlgorithm::StreamCipher { key: *active_key }
+                    }
+                    QuicLbCryptoMode::BlockCipher => LbAlgorithm::BlockCipher { key: *active_key },
+                };
+                let active_cfg = LbConfig::try_new(
+                    ConfigId::try_new(cfg_id).expect("cfg_id"),
+                    sid_len,
+                    nonce_len,
+                    LengthMode::SelfDescribing,
+                    algo,
+                )
+                .expect("lb_cfg");
+                let sid_val = 0x2000_0000u32 + core as u32;
+                let sid_be = sid_val.to_be_bytes();
+                let sid = ServerId::try_from_slice(&sid_be[4 - sid_len..]).expect("sid");
+                let cid_gen = CidGenerator::try_new(active_cfg, sid).expect("cid gen");
+                let nonce = [0x41u8.wrapping_add(core as u8); 16];
+                let cid = cid_gen
+                    .generate(&nonce[..nonce_len], 0x15)
+                    .expect("generate cid");
+
+                let mut short_pkt = vec![0x43];
+                short_pkt.extend_from_slice(cid.as_slice());
+                short_pkt.push(core as u8);
+
+                let mut long_pkt = vec![0xc0, 0x00, 0x00, 0x00, 0x01, cid.as_slice().len() as u8];
+                long_pkt.extend_from_slice(cid.as_slice());
+                long_pkt.push(0x00); // zero SCID len
+                long_pkt.push(core as u8);
+
+                sender.send_to(&short_pkt, addr).expect("send short");
+                sender.send_to(&long_pkt, addr).expect("send long");
+            }
+
+            let mut counts = [0usize; NUM_CORES];
+            let mut cqes = Vec::new();
+            let dl = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < dl && counts != [2; NUM_CORES] {
+                for (i, w) in workers.iter_mut().enumerate() {
+                    cqes.clear();
+                    let _ = w.driver_mut().poll_completions(0, &mut cqes);
+                    for ev in cqes.drain(..) {
+                        if let IoCompletion::Rx(p) = ev {
+                            let tag = *w
+                                .driver_mut()
+                                .pool()
+                                .view(p.datagram.buf)
+                                .expect("view")
+                                .last()
+                                .expect("tag");
+                            let _ = w.driver_mut().pool().release(p.datagram.buf);
+                            assert_eq!(
+                                usize::from(tag),
+                                i,
+                                "{name} ({phase}): worker {i} got packet tagged for core {tag}"
+                            );
+                            counts[i] += 1;
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(
+                counts, [2; NUM_CORES],
+                "{name} ({phase}): expected 2 packets per worker, got {counts:?}"
+            );
+        };
+
+        send_and_verify(&key1, "key1");
+
+        // Hitless live AES-128 key rotation inside the kernel BPF_MAP_TYPE_ARRAY without reload!
+        handle
+            .rotate_encrypted_key(&key2)
+            .expect("live key rotation");
+        send_and_verify(&key2, "key2-rotated");
+    }
+}

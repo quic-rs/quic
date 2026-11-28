@@ -7,7 +7,7 @@ use aes::{Aes128, Aes256};
 use chacha20::cipher::{KeyIvInit, StreamCipherCore};
 use chacha20::variants::Ietf;
 use chacha20::{ChaChaCore, R20};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::Zeroize;
 
 use crate::error::CryptoError;
 
@@ -17,13 +17,12 @@ pub const HEADER_SAMPLE_LEN: usize = 16;
 /// Header protection mask length in bytes (1 byte for first octet + up to 4 PN bytes).
 pub const HEADER_MASK_LEN: usize = 5;
 
-/// Cipher-specific header protection key material.
-#[derive(Zeroize, ZeroizeOnDrop)]
+/// Cipher-specific pre-expanded header protection key material.
 pub(crate) enum HeaderProtectionKind {
     /// AES-128-ECB header protection key (16 bytes, RFC 9001 §5.4.3).
-    Aes128([u8; 16]),
+    Aes128(Aes128),
     /// AES-256-ECB header protection key (32 bytes, RFC 9001 §5.4.3).
-    Aes256([u8; 32]),
+    Aes256(Aes256),
     /// ChaCha20 header protection key (32 bytes, RFC 9001 §5.4.4).
     ChaCha20([u8; 32]),
 }
@@ -31,9 +30,24 @@ pub(crate) enum HeaderProtectionKind {
 /// QUIC header protection key.
 ///
 /// Key material is zeroized on drop and redacted in `Debug` output.
-#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct HeaderProtectionKey {
     kind: HeaderProtectionKind,
+    #[cfg(test)]
+    raw_key_copy: [u8; 32],
+    #[cfg(test)]
+    raw_key_len: u8,
+}
+
+impl Drop for HeaderProtectionKey {
+    fn drop(&mut self) {
+        if let HeaderProtectionKind::ChaCha20(ref mut k) = self.kind {
+            k.zeroize();
+        }
+        #[cfg(test)]
+        {
+            self.raw_key_copy.zeroize();
+        }
+    }
 }
 
 impl fmt::Debug for HeaderProtectionKey {
@@ -51,27 +65,51 @@ impl fmt::Debug for HeaderProtectionKey {
 }
 
 impl HeaderProtectionKey {
-    /// Creates an AES-128 header protection key.
+    /// Creates an AES-128 header protection key with pre-expanded round keys.
     #[must_use]
-    pub const fn new_aes_128(key: [u8; 16]) -> Self {
+    pub fn new_aes_128(mut key: [u8; 16]) -> Self {
+        #[cfg(test)]
+        let raw_key_copy = {
+            let mut out = [0u8; 32];
+            out[..16].copy_from_slice(&key);
+            out
+        };
+        let cipher = Aes128::new((&key).into());
+        key.zeroize();
         Self {
-            kind: HeaderProtectionKind::Aes128(key),
+            kind: HeaderProtectionKind::Aes128(cipher),
+            #[cfg(test)]
+            raw_key_copy,
+            #[cfg(test)]
+            raw_key_len: 16,
         }
     }
 
-    /// Creates an AES-256 header protection key.
+    /// Creates an AES-256 header protection key with pre-expanded round keys.
     #[must_use]
-    pub const fn new_aes_256(key: [u8; 32]) -> Self {
+    pub fn new_aes_256(mut key: [u8; 32]) -> Self {
+        #[cfg(test)]
+        let raw_key_copy = key;
+        let cipher = Aes256::new((&key).into());
+        key.zeroize();
         Self {
-            kind: HeaderProtectionKind::Aes256(key),
+            kind: HeaderProtectionKind::Aes256(cipher),
+            #[cfg(test)]
+            raw_key_copy,
+            #[cfg(test)]
+            raw_key_len: 32,
         }
     }
 
     /// Creates a ChaCha20 header protection key.
     #[must_use]
-    pub const fn new_chacha20(key: [u8; 32]) -> Self {
+    pub fn new_chacha20(key: [u8; 32]) -> Self {
         Self {
             kind: HeaderProtectionKind::ChaCha20(key),
+            #[cfg(test)]
+            raw_key_copy: key,
+            #[cfg(test)]
+            raw_key_len: 32,
         }
     }
 
@@ -79,14 +117,12 @@ impl HeaderProtectionKey {
     #[must_use]
     pub fn new_mask(&self, sample: &[u8; HEADER_SAMPLE_LEN]) -> [u8; HEADER_MASK_LEN] {
         match &self.kind {
-            HeaderProtectionKind::Aes128(key) => {
-                let cipher = Aes128::new(key.into());
+            HeaderProtectionKind::Aes128(cipher) => {
                 let mut block = *sample;
                 cipher.encrypt_block((&mut block).into());
                 [block[0], block[1], block[2], block[3], block[4]]
             }
-            HeaderProtectionKind::Aes256(key) => {
-                let cipher = Aes256::new(key.into());
+            HeaderProtectionKind::Aes256(cipher) => {
                 let mut block = *sample;
                 cipher.encrypt_block((&mut block).into());
                 [block[0], block[1], block[2], block[3], block[4]]
@@ -113,10 +149,7 @@ impl HeaderProtectionKey {
 
     #[cfg(test)]
     pub(crate) fn raw_key(&self) -> &[u8] {
-        match &self.kind {
-            HeaderProtectionKind::Aes128(k) => k,
-            HeaderProtectionKind::Aes256(k) | HeaderProtectionKind::ChaCha20(k) => k,
-        }
+        &self.raw_key_copy[..usize::from(self.raw_key_len)]
     }
 }
 

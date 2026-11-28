@@ -27,7 +27,7 @@ pub use config::{
 };
 
 use config::{QueuedDatagram, ReceivedDatagram};
-use quic_buf::{DurationNs, InstantNs};
+use quic_buf::{BufId, DurationNs, InstantNs};
 use quic_crypto::{CipherSuite, KeySet, PacketKey, TrafficSecret, derive_initial_keys};
 
 use crate::cc::BbrV3;
@@ -61,6 +61,24 @@ const MAX_INIT_HS_INFLIGHT: usize = 8;
 
 /// Maximum queued path control items (challenges, responses, abandons).
 const MAX_PATH_CTRL: usize = 4;
+
+/// Fixed `#![no_std]` queue depth for zero-copy [`SlabPool`](quic_buf::SlabPool) datagram handles.
+const MAX_POOLED_DGRAMS: usize = 32;
+
+/// Zero-copy RFC 9221 `DATAGRAM` payload descriptor referencing an owned [`SlabPool`](quic_buf::SlabPool) slot.
+///
+/// Returned by [`Connection::recv_datagram_buf`] with the slot's active view already advanced and
+/// truncated to the exact datagram payload (retaining QUIC header bytes as headroom for zero-copy
+/// in-place re-framing and forwarding via [`Connection::send_datagram_buf`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PooledDatagram {
+    /// Generational buffer handle owned by the caller until forwarded or released.
+    pub buf: BufId,
+    /// Active payload length in bytes.
+    pub len: u16,
+    /// Multipath path on which this datagram arrived.
+    pub path_id: PathId,
+}
 
 /// Strict `#![no_std]` completion-first Sans-I/O QUIC Connection.
 #[derive(Debug)]
@@ -137,6 +155,8 @@ pub struct Connection<const MAX_PATHS: usize = 4, const MAX_INFLIGHT: usize = 64
     // Outbound & inbound datagram queues and path control queues.
     datagram_queue: BoundedQueue<QueuedDatagram, MAX_QUEUED_TX_DGRAMS>,
     rx_datagrams: BoundedQueue<ReceivedDatagram, MAX_QUEUED_RX_DGRAMS>,
+    tx_datagram_bufs: InlineQueue<(Option<PathId>, BufId, u16), MAX_POOLED_DGRAMS>,
+    rx_datagram_bufs: InlineQueue<PooledDatagram, MAX_POOLED_DGRAMS>,
     path_challenges: InlineQueue<(PathId, [u8; 8]), MAX_PATH_CTRL>,
     path_responses: InlineQueue<(PathId, [u8; 8]), MAX_PATH_CTRL>,
     path_abandons: InlineQueue<(PathId, VarInt), MAX_PATH_CTRL>,
@@ -296,6 +316,8 @@ impl<const MAX_PATHS: usize, const MAX_INFLIGHT: usize> Connection<MAX_PATHS, MA
             close_frame_pending: None,
             datagram_queue: BoundedQueue::new(tx_dg_cap),
             rx_datagrams: BoundedQueue::new(rx_dg_cap),
+            tx_datagram_bufs: InlineQueue::new(),
+            rx_datagram_bufs: InlineQueue::new(),
             path_challenges: InlineQueue::new(),
             path_responses: InlineQueue::new(),
             path_abandons: InlineQueue::new(),

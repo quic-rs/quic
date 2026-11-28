@@ -21,6 +21,8 @@ mod fallback;
 mod iocp;
 #[cfg(target_os = "linux")]
 mod pbuf_ring;
+#[cfg(target_os = "linux")]
+mod send_zc;
 mod udp_opts;
 #[cfg(target_os = "linux")]
 mod uring;
@@ -78,6 +80,8 @@ pub struct SocketCapabilities {
     pub recvmsg_multishot: bool,
     /// Whether `IORING_REGISTER_PBUF_RING` + `RecvMsgMulti` zero-copy RX is active.
     pub pbuf_ring: bool,
+    /// Whether `IORING_OP_SENDMSG_ZC` zero-copy TX with `IORING_CQE_F_NOTIF` tracking is active.
+    pub sendmsg_zc: bool,
 }
 
 /// Configuration for binding a completion-first UDP driver.
@@ -97,6 +101,8 @@ pub struct IoConfig {
     pub enable_gro: bool,
     /// Request `UDP_GSO` (`UDP_SEGMENT`) send coalescing when kernel supports it.
     pub enable_gso: bool,
+    /// Request `IORING_OP_SENDMSG_ZC` zero-copy TX when the Linux kernel supports it.
+    pub enable_sendmsg_zc: bool,
     /// Prefer Linux `io_uring` when available (set false to force fallback testing).
     pub prefer_io_uring: bool,
 }
@@ -113,6 +119,7 @@ impl IoConfig {
             enable_txtime: true,
             enable_gro: true,
             enable_gso: true,
+            enable_sendmsg_zc: true,
             prefer_io_uring: true,
         }
     }
