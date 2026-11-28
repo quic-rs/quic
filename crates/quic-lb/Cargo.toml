@@ -1,0 +1,19 @@
+[package]
+name = "quic-lb"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust no_std draft-ietf-quic-load-balancers (QUIC-LB) Connection ID encoding and stateless routing"
+
+[features]
+default = []
+std = []
+
+[dependencies]
+aes.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,46 @@
+[package]
+name = "quic-uring"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Completion-first, thread-per-core zero-copy I/O data plane (Linux io_uring registered SlabPool buffers, UDP GSO/GRO, SO_TXTIME pacing, eBPF/cBPF SO_REUSEPORT QUIC-LB routing, cross-platform fallback)"
+
+[dependencies]
+quic-buf = { workspace = true, features = ["std"] }
+quic-lb = { workspace = true, features = ["std"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring.workspace = true
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinSock",
+    "Win32_System_IO",
+] }
+
+[dev-dependencies]
+quic-core = { workspace = true, features = ["std"] }
+quic-crypto = { workspace = true, features = ["std"] }
+quic-tls-rustls = { workspace = true, features = ["test-util"] }
+
+[lints.rust]
+unsafe_code = "allow"
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+trivial_casts = "warn"
+trivial_numeric_casts = "warn"
+unused_qualifications = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+undocumented_unsafe_blocks = "deny"
+allow_attributes_without_reason = "warn"
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"

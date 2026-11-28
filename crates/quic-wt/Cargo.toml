@@ -1,0 +1,25 @@
+[package]
+name = "quic-wt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Sans-I/O WebTransport over HTTP/3 (RFC 9220, RFC 9297, draft-ietf-webtrans-http3) directly over quic-h3 and quic-core"
+
+[features]
+default = ["std"]
+std = ["quic-core/std", "quic-h3/std"]
+
+[dependencies]
+quic-core.workspace = true
+quic-h3.workspace = true
+
+[dev-dependencies]
+quic-buf = { workspace = true, features = ["std"] }
+quic-crypto = { workspace = true, features = ["std"] }
+quic-sim = { path = "../quic-sim" }
+quic-tls-rustls = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true
