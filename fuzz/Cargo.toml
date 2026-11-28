@@ -1,0 +1,43 @@
+[package]
+name = "quic-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+quic-buf = { path = "../crates/quic-buf", features = ["std"] }
+quic-core = { path = "../crates/quic-core", features = ["std"] }
+quic-crypto = { path = "../crates/quic-crypto", features = ["std"] }
+quic-h3 = { path = "../crates/quic-h3", features = ["std"] }
+
+[[bin]]
+name = "packet_parse"
+path = "fuzz_targets/packet_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "frame_decode"
+path = "fuzz_targets/frame_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "qpack_decode"
+path = "fuzz_targets/qpack_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h3_state_machine"
+path = "fuzz_targets/h3_state_machine.rs"
+test = false
+doc = false
+bench = false
